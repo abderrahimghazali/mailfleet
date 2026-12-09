@@ -1,4 +1,3 @@
-use crate::agent::models::{AgentMessage, AgentSession};
 use crate::database::models::*;
 use anyhow::{bail, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -555,119 +554,9 @@ pub fn count_event(conn: &Connection, campaign_id: Uuid, event: &EventType) -> R
     Ok(updated > 0)
 }
 
-// Agent sessions
-
-fn message_from_row(row: &Row) -> rusqlite::Result<AgentMessage> {
-    Ok(AgentMessage {
-        id: uuid_at(row, 0)?,
-        role: enum_at(row, 1)?,
-        content: row.get(2)?,
-        timestamp: time_at(row, 3)?,
-    })
-}
-
-fn session_from_row(row: &Row) -> rusqlite::Result<AgentSession> {
-    Ok(AgentSession {
-        id: uuid_at(row, 0)?,
-        title: row.get(1)?,
-        created_at: time_at(row, 2)?,
-        updated_at: time_at(row, 3)?,
-        messages: Vec::new(),
-    })
-}
-
-fn with_messages(conn: &Connection, mut session: AgentSession) -> Result<AgentSession> {
-    session.messages = query_all(
-        conn,
-        "SELECT id, role, content, timestamp FROM agent_messages
-         WHERE session_id = ?1 ORDER BY seq",
-        [session.id.to_string()],
-        message_from_row,
-    )?;
-    Ok(session)
-}
-
-/// Newest first.
-pub fn agent_sessions(conn: &Connection) -> Result<Vec<AgentSession>> {
-    query_all(
-        conn,
-        "SELECT id, title, created_at, updated_at FROM agent_sessions
-         ORDER BY created_at DESC, rowid DESC",
-        [],
-        session_from_row,
-    )?
-    .into_iter()
-    .map(|session| with_messages(conn, session))
-    .collect()
-}
-
-pub fn agent_session(conn: &Connection, id: Uuid) -> Result<Option<AgentSession>> {
-    conn.query_row(
-        "SELECT id, title, created_at, updated_at FROM agent_sessions WHERE id = ?1",
-        [id.to_string()],
-        session_from_row,
-    )
-    .optional()?
-    .map(|session| with_messages(conn, session))
-    .transpose()
-}
-
-pub fn insert_agent_session(conn: &Connection, session: &AgentSession) -> Result<()> {
-    conn.execute(
-        "INSERT INTO agent_sessions (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            session.id.to_string(),
-            session.title,
-            ts(&session.created_at),
-            ts(&session.updated_at)
-        ],
-    )?;
-    Ok(())
-}
-
-pub fn delete_agent_session(conn: &Connection, id: Uuid) -> Result<()> {
-    conn.execute("DELETE FROM agent_sessions WHERE id = ?1", [id.to_string()])?;
-    Ok(())
-}
-
-pub fn rename_agent_session(conn: &Connection, id: Uuid, title: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE agent_sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id.to_string(), title, ts(&Utc::now())],
-    )?;
-    Ok(())
-}
-
-pub fn append_agent_message(
-    conn: &Connection,
-    session_id: Uuid,
-    message: &AgentMessage,
-) -> Result<()> {
-    let session = session_id.to_string();
-    conn.execute(
-        "INSERT INTO agent_messages (id, session_id, seq, role, content, timestamp)
-         VALUES (?1, ?2,
-                 (SELECT coalesce(max(seq) + 1, 0) FROM agent_messages WHERE session_id = ?2),
-                 ?3, ?4, ?5)",
-        params![
-            message.id.to_string(),
-            session,
-            variant(&message.role)?,
-            message.content,
-            ts(&message.timestamp)
-        ],
-    )?;
-    conn.execute(
-        "UPDATE agent_sessions SET updated_at = ?2 WHERE id = ?1",
-        params![session, ts(&Utc::now())],
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::models::MessageRole;
     use crate::database::db;
 
     fn database() -> Connection {
@@ -842,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_templates_and_sessions_round_trip() {
+    fn settings_and_templates_round_trip() {
         let conn = database();
 
         let mut stored = Settings::default();
@@ -864,31 +753,5 @@ mod tests {
         save_template(&conn, &t).unwrap();
         assert_eq!(templates(&conn).unwrap().len(), 1);
         assert_eq!(template(&conn, t.id).unwrap().unwrap().name, "Welcome 2");
-
-        let session = AgentSession {
-            id: Uuid::new_v4(),
-            title: "New Chat".into(),
-            messages: Vec::new(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-        insert_agent_session(&conn, &session).unwrap();
-        for (role, content) in [(MessageRole::User, "hi"), (MessageRole::Assistant, "hello")] {
-            let message = AgentMessage {
-                id: Uuid::new_v4(),
-                role,
-                content: content.into(),
-                timestamp: Utc::now(),
-            };
-            append_agent_message(&conn, session.id, &message).unwrap();
-        }
-        rename_agent_session(&conn, session.id, "Greeting").unwrap();
-        let loaded = agent_session(&conn, session.id).unwrap().unwrap();
-        assert_eq!(loaded.title, "Greeting");
-        let contents: Vec<&str> = loaded.messages.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(contents, ["hi", "hello"]);
-
-        delete_agent_session(&conn, session.id).unwrap();
-        assert!(agent_sessions(&conn).unwrap().is_empty());
     }
 }

@@ -65,7 +65,10 @@ fn restrict(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 
-const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_initial.sql"),
+    include_str!("migrations/0002_remove_agent.sql"),
+];
 
 pub fn open(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)

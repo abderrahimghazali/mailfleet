@@ -46,7 +46,6 @@
 - **Merge Tags** — Personalize emails with {{first_name}}, {{last_name}}, {{email}}
 - **Auto-Unsubscribe** — CAN-SPAM/GDPR compliant unsubscribe links auto-injected
 - **Auto-Suppression** — Bounced and complained contacts automatically flagged and skipped
-- **AI Agent** — Built-in email marketing assistant (Anthropic, OpenAI, Claude Code, or custom provider)
 - **macOS Desktop App** — Native app built with Tauri 2
 
 ## Tech Stack

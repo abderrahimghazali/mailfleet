@@ -31,27 +31,6 @@ const AWS_REGIONS = [
   { value: 'ca-central-1', label: 'Canada (Central)' },
 ]
 
-const MODEL_NAMES: Record<string, string> = {
-  'claude-sonnet-4-20250514': 'Claude Sonnet 4',
-  'claude-opus-4-20250514': 'Claude Opus 4',
-  'claude-haiku-4-20250414': 'Claude Haiku 4',
-  'gpt-5': 'GPT-5',
-  'gpt-5-mini': 'GPT-5 Mini',
-  'gpt-4.1': 'GPT-4.1',
-  'gpt-4.1-mini': 'GPT-4.1 Mini',
-  'gpt-4.1-nano': 'GPT-4.1 Nano',
-  'gpt-4o': 'GPT-4o',
-  'gpt-4o-mini': 'GPT-4o Mini',
-  'o3': 'o3',
-  'o3-mini': 'o3 Mini',
-  'o3-pro': 'o3 Pro',
-  'o4-mini': 'o4 Mini',
-}
-
-function modelDisplayName(id: string): string {
-  return MODEL_NAMES[id] || id
-}
-
 function Settings() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -62,34 +41,23 @@ function Settings() {
   const [showSecretKey, setShowSecretKey] = useState(false)
   const [settingUpTracking, setSettingUpTracking] = useState(false)
   const [trackingEnabled, setTrackingEnabled] = useState(false)
-  const [showAiKey, setShowAiKey] = useState(false)
-  const [claudeCodeStatus, setClaudeCodeStatus] = useState<{ loggedIn: boolean; email?: string; orgName?: string; subscriptionType?: string } | null>(null)
-  const [checkingClaude, setCheckingClaude] = useState(false)
-  const [aiModels, setAiModels] = useState<string[]>(['claude-sonnet-4-20250514', 'claude-haiku-4-20250414', 'claude-opus-4-20250514'])
 
   const [formData, setFormData] = useState({
     ses_access_key: '', ses_secret_key: '', ses_region: 'us-east-1',
     default_from_email: '', default_from_name: '',
     theme: 'Light' as 'Light' | 'Dark',
-    ai_provider: 'Anthropic', ai_api_key: '', ai_model: 'claude-sonnet-4-20250514', ai_custom_endpoint: '',
   })
 
   useEffect(() => {
     async function load() {
       try {
         const settings: SettingsType = await DatabaseService.getSettings()
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const ai = (settings as any).ai_settings || {}
         setFormData({
           ses_access_key: settings.ses_settings.access_key_id || '', ses_secret_key: settings.ses_settings.secret_access_key || '',
           ses_region: settings.ses_settings.region || 'us-east-1',
           default_from_email: settings.app_settings.default_from_email || '', default_from_name: settings.app_settings.default_from_name || '',
           theme: settings.app_settings.theme || 'Light',
-          ai_provider: ai.provider || 'Anthropic', ai_api_key: ai.api_key || '',
-          ai_model: ai.model || 'claude-sonnet-4-20250514', ai_custom_endpoint: ai.custom_endpoint || '',
         })
-        if (ai.provider === 'ClaudeCode') { try { const s = await DatabaseService.checkClaudeCodeStatus(); setClaudeCodeStatus(s) } catch { /* ignore */ } }
-        else if (ai.provider) { try { const m = await DatabaseService.getAiProviderModels(ai.provider); setAiModels(m) } catch { /* ignore */ } }
         if (settings.ses_settings.verified) setTestResult('success')
         if (settings.ses_settings.tracking_config_set) setTrackingEnabled(true)
       } catch (e) { console.error('Failed to load settings:', e) }
@@ -113,8 +81,6 @@ function Settings() {
         ses_access_key: formData.ses_access_key || undefined, ses_secret_key: formData.ses_secret_key || undefined,
         ses_region: formData.ses_region, default_from_email: formData.default_from_email || undefined,
         default_from_name: formData.default_from_name || undefined, theme: formData.theme.toLowerCase(),
-        ai_provider: formData.ai_provider, ai_api_key: formData.ai_api_key || undefined,
-        ai_model: formData.ai_model, ai_custom_endpoint: formData.ai_custom_endpoint || undefined,
       })
       toast.success('Settings saved!')
     } catch { toast.error('Failed to save') }
@@ -232,84 +198,6 @@ function Settings() {
                 {settingUpTracking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : trackingEnabled ? 'Reconfigure' : 'Enable'}
               </Button>
             </div>
-          </section>
-
-          <div className="border-t" />
-
-          {/* ── AI Agent ── */}
-          <section className="space-y-4">
-            <div>
-              <h3 className="text-sm font-semibold">AI Agent</h3>
-              <p className="text-xs text-muted-foreground">Provider for the agent assistant</p>
-            </div>
-            <div className={formData.ai_provider === 'ClaudeCode' ? '' : 'grid grid-cols-2 gap-3'}>
-              <div className="space-y-1.5">
-                <Label className="text-xs">Provider</Label>
-                <Select value={formData.ai_provider} onValueChange={async (v) => {
-                  setFormData(p => ({ ...p, ai_provider: v, ai_model: '' }))
-                  if (v === 'ClaudeCode') {
-                    setCheckingClaude(true)
-                    try { const s = await DatabaseService.checkClaudeCodeStatus(); setClaudeCodeStatus(s) }
-                    catch { /* ignore */ setClaudeCodeStatus({ loggedIn: false }) }
-                    finally { setCheckingClaude(false) }
-                  } else {
-                    try { const m = await DatabaseService.getAiProviderModels(v); setAiModels(m); setFormData(p => ({ ...p, ai_model: m[0] || '' })) } catch { /* ignore */ }
-                  }
-                }}>
-                  <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="ClaudeCode">Claude Code (uses your session)</SelectItem>
-                    <SelectItem value="Anthropic">Anthropic (API key)</SelectItem>
-                    <SelectItem value="OpenAI">OpenAI</SelectItem>
-                    <SelectItem value="Custom">Custom</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              {formData.ai_provider !== 'ClaudeCode' && (
-                <div className="space-y-1.5">
-                  <Label className="text-xs">Model</Label>
-                  <Select value={formData.ai_model || ''} onValueChange={(v) => setFormData(p => ({ ...p, ai_model: v }))}>
-                    <SelectTrigger className="h-9"><SelectValue placeholder="Select model" /></SelectTrigger>
-                    <SelectContent>{aiModels.map((m) => <SelectItem key={m} value={m}>{modelDisplayName(m)}</SelectItem>)}</SelectContent>
-                  </Select>
-                </div>
-              )}
-            </div>
-            {formData.ai_provider === 'ClaudeCode' ? (
-              <div className="rounded-lg border px-3 py-2.5 text-xs space-y-1.5">
-                {checkingClaude ? (
-                  <div className="flex items-center gap-2 text-muted-foreground">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    Checking Claude Code session...
-                  </div>
-                ) : claudeCodeStatus?.loggedIn ? (
-                  <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800">
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>Logged in as <strong>{claudeCodeStatus.email}</strong>{claudeCodeStatus.orgName ? ` (${claudeCodeStatus.orgName})` : ''}{claudeCodeStatus.subscriptionType ? ` · ${claudeCodeStatus.subscriptionType}` : ''}</span>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2 text-red-600 dark:text-red-400 border-red-200 dark:border-red-800">
-                    <span className="shrink-0">✕</span>
-                    <span>Not logged in. Run <code className="bg-muted px-1 rounded">claude login</code> in your terminal first.</span>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                <Label className="text-xs">API Key</Label>
-                <PasswordInput id="aik" value={formData.ai_api_key} show={showAiKey} onToggle={() => setShowAiKey(!showAiKey)}
-                  onChange={(v) => setFormData(p => ({ ...p, ai_api_key: v }))} placeholder={formData.ai_provider === 'Anthropic' ? 'sk-ant-api03-...' : 'sk-...'} />
-                {formData.ai_provider === 'Anthropic' && (
-                  <p className="text-[11px] text-muted-foreground">Get your API key at <a href="https://console.anthropic.com/settings/keys" target="_blank" className="text-primary underline">console.anthropic.com</a></p>
-                )}
-              </div>
-            )}
-            {formData.ai_provider === 'Custom' && (
-              <div className="space-y-1.5">
-                <Label className="text-xs">Endpoint URL</Label>
-                <Input value={formData.ai_custom_endpoint || ''} onChange={(e) => setFormData(p => ({ ...p, ai_custom_endpoint: e.target.value }))} placeholder="https://api.example.com/v1/chat/completions" />
-              </div>
-            )}
           </section>
 
           <div className="border-t" />

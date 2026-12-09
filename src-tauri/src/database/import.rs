@@ -1,4 +1,3 @@
-use crate::agent::models::AgentSessionsData;
 use crate::database::models::*;
 use crate::database::repo::{ts, variant};
 use anyhow::{Context, Result};
@@ -35,8 +34,6 @@ pub struct ImportReport {
     pub analytics_dropped: usize,
     pub events: usize,
     pub suppressions: usize,
-    pub agent_sessions: usize,
-    pub agent_messages: usize,
 }
 
 /// Copies the legacy JSON files in `dir` into the database, once. Returns
@@ -59,7 +56,6 @@ pub fn import_legacy_json(conn: &mut Connection, dir: &Path) -> Result<Option<Im
     let settings: Settings = read_or_default(dir, "settings.json")?;
     let analytics: AnalyticsData = read_or_default(dir, "analytics.json")?;
     let suppression: SuppressionData = read_or_default(dir, "suppression.json")?;
-    let sessions: AgentSessionsData = read_or_default(dir, "agent_sessions.json")?;
 
     let mut report = ImportReport::default();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -280,34 +276,6 @@ pub fn import_legacy_json(conn: &mut Connection, dir: &Path) -> Result<Option<Im
         )?;
     }
 
-    for s in &sessions.sessions {
-        tx.execute(
-            "INSERT INTO agent_sessions (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                s.id.to_string(),
-                s.title,
-                ts(&s.created_at),
-                ts(&s.updated_at)
-            ],
-        )?;
-        report.agent_sessions += 1;
-        for (seq, m) in s.messages.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO agent_messages (id, session_id, seq, role, content, timestamp)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    m.id.to_string(),
-                    s.id.to_string(),
-                    seq as i64,
-                    variant(&m.role)?,
-                    m.content,
-                    ts(&m.timestamp)
-                ],
-            )?;
-            report.agent_messages += 1;
-        }
-    }
-
     tx.execute(
         "INSERT INTO app_meta (key, value) VALUES (?1, ?2)",
         params![MARKER, serde_json::to_string(&report)?],
@@ -463,20 +431,6 @@ mod tests {
                   "timestamp": "2026-02-01T00:00:00Z", "campaign_id": CAMPAIGN }
             ]}),
         );
-        write(
-            dir,
-            "agent_sessions.json",
-            json!({ "sessions": [{
-                "id": LIST_A, "title": "New Chat",
-                "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
-                "messages": [
-                    { "id": OLD_CONTACT, "role": "User", "content": "hi",
-                      "timestamp": "2026-01-01T00:00:00Z" },
-                    { "id": NEW_CONTACT, "role": "Assistant", "content": "hello",
-                      "timestamp": "2026-01-01T00:00:01Z" }
-                ]
-            }]}),
-        );
     }
 
     #[test]
@@ -548,7 +502,6 @@ mod tests {
         assert_eq!(report.analytics_dropped, 1);
         assert_eq!(report.events, 1);
         assert_eq!(report.suppressions, 1);
-        assert_eq!(report.agent_messages, 2);
 
         assert_eq!(count(&conn, "campaign_lists"), 1);
         assert_eq!(count(&conn, "campaign_stats"), 1);

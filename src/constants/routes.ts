@@ -16,5 +16,4 @@ export const route = {
   templateEdit: '/templates/$templateId/edit',
   analytics: '/analytics',
   settings: '/settings',
-  agents: '/agents',
 } as const

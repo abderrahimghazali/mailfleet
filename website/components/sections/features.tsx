@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "@/lib/utils";
-import { Cloud, Sparkles, Shield, HardDrive } from "lucide-react";
+import { Cloud, MailCheck, Shield, HardDrive } from "lucide-react";
 
 /* ── Interactive mockups ──────────────────────────────────────── */
 
@@ -367,9 +367,9 @@ const primaryFeatures = [
 
 const secondaryFeatures = [
   { icon: Cloud, title: "AWS SES", description: "Your credentials, your sending. Rate limiting and reputation management built in." },
-  { icon: Sparkles, title: "AI Assistant", description: "Anthropic, OpenAI, or custom providers. Generate subject lines, copy, and more." },
+  { icon: MailCheck, title: "Email Validation", description: "Check format, MX records, and disposable domains before you send." },
   { icon: Shield, title: "CAN-SPAM & GDPR", description: "Compliant unsubscribe links injected automatically. Bounce suppression out of the box." },
-  { icon: HardDrive, title: "No Database", description: "Portable JSON files. Back up by copying a folder. Zero configuration." },
+  { icon: HardDrive, title: "Local Storage", description: "Your data stays in one SQLite file on your machine. Zero configuration." },
 ];
 
 /* ── Component ────────────────────────────────────────────────── */
