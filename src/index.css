@@ -147,11 +147,6 @@
   @apply shadow-md -translate-y-0.5;
 }
 
-/* Gradient text utility */
-.text-gradient {
-  @apply bg-clip-text text-transparent bg-linear-to-r from-primary to-chart-4;
-}
-
 /* Maily editor */
 .maily-editor-wrapper {
   border-radius: var(--radius-lg);
@@ -186,14 +181,4 @@
 /* Prevent Tauri drag region from capturing editor drags */
 .maily-editor-wrapper * {
   -webkit-app-region: no-drag;
-}
-
-/* Subtle noise texture overlay for depth */
-.noise-bg::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  opacity: 0.015;
-  pointer-events: none;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)'/%3E%3C/svg%3E");
 }

@@ -43,7 +43,6 @@ pub fn run() {
             get_contact_list_by_id,
             update_contact_list,
             delete_contact_list,
-            get_contacts,
             get_contacts_by_list_id,
             create_contact,
             delete_contact,

@@ -299,13 +299,6 @@ pub async fn delete_contact(storage: State<'_, DatabaseState>, id: String) -> Re
 
 // Contact commands
 #[tauri::command]
-pub async fn get_contacts(storage: State<'_, DatabaseState>) -> Result<Vec<Contact>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-    Ok(data.contacts)
-}
-
-#[tauri::command]
 pub async fn create_contact(
     storage: State<'_, DatabaseState>,
     email: String,
