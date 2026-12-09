@@ -87,10 +87,6 @@ export class DatabaseService {
   }
 
   // Contact operations
-  static async getContacts(): Promise<Contact[]> {
-    return invoke('get_contacts');
-  }
-
   static async getContactsByListId(listId: string): Promise<Contact[]> {
     return invoke('get_contacts_by_list_id', { listId });
   }

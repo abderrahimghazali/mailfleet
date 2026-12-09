@@ -13,67 +13,6 @@ static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
         .expect("Failed to build HTTP client")
 });
 
-/// Resolve API key from Claude Code's local session
-#[allow(dead_code)]
-fn resolve_claude_code_key() -> Option<String> {
-    // 1. Check ANTHROPIC_API_KEY env var
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-        if !key.is_empty() {
-            return Some(key);
-        }
-    }
-
-    // 2. Read from macOS keychain: "Claude Code-credentials"
-    #[cfg(target_os = "macos")]
-    {
-        let output = std::process::Command::new("security")
-            .args([
-                "find-generic-password",
-                "-s",
-                "Claude Code-credentials",
-                "-w",
-            ])
-            .output()
-            .ok()?;
-
-        if output.status.success() {
-            let creds_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&creds_str) {
-                if let Some(token) = json
-                    .get("claudeAiOauth")
-                    .and_then(|o| o.get("accessToken"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !token.is_empty() {
-                        return Some(token.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Fallback: check config files
-    if let Some(home) = dirs::home_dir() {
-        for path in [home.join(".claude.json"), home.join(".claude/config.json")] {
-            if path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                        for key_name in ["apiKey", "primaryApiKey"] {
-                            if let Some(key) = json.get(key_name).and_then(|v| v.as_str()) {
-                                if !key.is_empty() {
-                                    return Some(key.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
 fn user_friendly_error(status: reqwest::StatusCode, raw: &str) -> String {
     error!("AI API error {}: {}", status, raw);
     match status.as_u16() {

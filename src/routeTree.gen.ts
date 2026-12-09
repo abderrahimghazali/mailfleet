@@ -24,7 +24,6 @@ import { Route as ContactsImportRouteImport } from './routes/contacts/import'
 import { Route as ContactsCreateListRouteImport } from './routes/contacts/create-list'
 import { Route as CampaignsCampaignIdRouteImport } from './routes/campaigns_/$campaignId'
 import { Route as CampaignsCreateRouteImport } from './routes/campaigns/create'
-import { Route as AnalyticsOverviewRouteImport } from './routes/analytics.overview'
 import { Route as TemplatesTemplateIdEditRouteImport } from './routes/templates_.$templateId.edit'
 import { Route as ContactsContactListIdEditRouteImport } from './routes/contacts/$contactListId/edit'
 import { Route as CampaignsCampaignIdEditRouteImport } from './routes/campaigns/$campaignId/edit'
@@ -104,11 +103,6 @@ const CampaignsCreateRoute = CampaignsCreateRouteImport.update({
   path: '/create',
   getParentRoute: () => CampaignsRoute,
 } as any)
-const AnalyticsOverviewRoute = AnalyticsOverviewRouteImport.update({
-  id: '/overview',
-  path: '/overview',
-  getParentRoute: () => AnalyticsRoute,
-} as any)
 const TemplatesTemplateIdEditRoute = TemplatesTemplateIdEditRouteImport.update({
   id: '/templates_/$templateId/edit',
   path: '/templates/$templateId/edit',
@@ -129,11 +123,10 @@ const CampaignsCampaignIdEditRoute = CampaignsCampaignIdEditRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/agents': typeof AgentsRoute
-  '/analytics': typeof AnalyticsRouteWithChildren
+  '/analytics': typeof AnalyticsRoute
   '/campaigns': typeof CampaignsRouteWithChildren
   '/settings': typeof SettingsRoute
   '/templates': typeof TemplatesRoute
-  '/analytics/overview': typeof AnalyticsOverviewRoute
   '/campaigns/create': typeof CampaignsCreateRoute
   '/campaigns/$campaignId': typeof CampaignsCampaignIdRoute
   '/contacts/create-list': typeof ContactsCreateListRoute
@@ -150,10 +143,9 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/agents': typeof AgentsRoute
-  '/analytics': typeof AnalyticsRouteWithChildren
+  '/analytics': typeof AnalyticsRoute
   '/settings': typeof SettingsRoute
   '/templates': typeof TemplatesRoute
-  '/analytics/overview': typeof AnalyticsOverviewRoute
   '/campaigns/create': typeof CampaignsCreateRoute
   '/campaigns/$campaignId': typeof CampaignsCampaignIdRoute
   '/contacts/create-list': typeof ContactsCreateListRoute
@@ -171,11 +163,10 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/agents': typeof AgentsRoute
-  '/analytics': typeof AnalyticsRouteWithChildren
+  '/analytics': typeof AnalyticsRoute
   '/campaigns': typeof CampaignsRouteWithChildren
   '/settings': typeof SettingsRoute
   '/templates': typeof TemplatesRoute
-  '/analytics/overview': typeof AnalyticsOverviewRoute
   '/campaigns/create': typeof CampaignsCreateRoute
   '/campaigns_/$campaignId': typeof CampaignsCampaignIdRoute
   '/contacts/create-list': typeof ContactsCreateListRoute
@@ -198,7 +189,6 @@ export interface FileRouteTypes {
     | '/campaigns'
     | '/settings'
     | '/templates'
-    | '/analytics/overview'
     | '/campaigns/create'
     | '/campaigns/$campaignId'
     | '/contacts/create-list'
@@ -218,7 +208,6 @@ export interface FileRouteTypes {
     | '/analytics'
     | '/settings'
     | '/templates'
-    | '/analytics/overview'
     | '/campaigns/create'
     | '/campaigns/$campaignId'
     | '/contacts/create-list'
@@ -239,7 +228,6 @@ export interface FileRouteTypes {
     | '/campaigns'
     | '/settings'
     | '/templates'
-    | '/analytics/overview'
     | '/campaigns/create'
     | '/campaigns_/$campaignId'
     | '/contacts/create-list'
@@ -257,7 +245,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AgentsRoute: typeof AgentsRoute
-  AnalyticsRoute: typeof AnalyticsRouteWithChildren
+  AnalyticsRoute: typeof AnalyticsRoute
   CampaignsRoute: typeof CampaignsRouteWithChildren
   SettingsRoute: typeof SettingsRoute
   TemplatesRoute: typeof TemplatesRoute
@@ -379,13 +367,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof CampaignsCreateRouteImport
       parentRoute: typeof CampaignsRoute
     }
-    '/analytics/overview': {
-      id: '/analytics/overview'
-      path: '/overview'
-      fullPath: '/analytics/overview'
-      preLoaderRoute: typeof AnalyticsOverviewRouteImport
-      parentRoute: typeof AnalyticsRoute
-    }
     '/templates_/$templateId/edit': {
       id: '/templates_/$templateId/edit'
       path: '/templates/$templateId/edit'
@@ -410,18 +391,6 @@ declare module '@tanstack/react-router' {
   }
 }
 
-interface AnalyticsRouteChildren {
-  AnalyticsOverviewRoute: typeof AnalyticsOverviewRoute
-}
-
-const AnalyticsRouteChildren: AnalyticsRouteChildren = {
-  AnalyticsOverviewRoute: AnalyticsOverviewRoute,
-}
-
-const AnalyticsRouteWithChildren = AnalyticsRoute._addFileChildren(
-  AnalyticsRouteChildren,
-)
-
 interface CampaignsRouteChildren {
   CampaignsCreateRoute: typeof CampaignsCreateRoute
   CampaignsIndexRoute: typeof CampaignsIndexRoute
@@ -441,7 +410,7 @@ const CampaignsRouteWithChildren = CampaignsRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AgentsRoute: AgentsRoute,
-  AnalyticsRoute: AnalyticsRouteWithChildren,
+  AnalyticsRoute: AnalyticsRoute,
   CampaignsRoute: CampaignsRouteWithChildren,
   SettingsRoute: SettingsRoute,
   TemplatesRoute: TemplatesRoute,

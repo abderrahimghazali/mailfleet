@@ -1,7 +1,8 @@
 import { useRef, useCallback } from 'react'
-import { Editor } from '@maily-to/core'
+import { Editor, type EditorProps } from '@maily-to/core'
 import '@maily-to/core/style.css'
-import type { JSONContent } from '@tiptap/react'
+
+type JSONContent = NonNullable<EditorProps['contentJson']>
 
 interface EmailEditorProps {
   contentJson?: JSONContent
