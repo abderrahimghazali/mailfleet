@@ -1,6 +1,7 @@
 use anyhow::Result;
 
-use crate::database::storage::DatabaseStorage;
+use crate::database::repo;
+use rusqlite::Connection;
 
 /// Sanitize user-controlled strings before inserting into system prompt
 /// Strips characters that could be used for prompt injection
@@ -14,20 +15,17 @@ fn sanitize_for_prompt(s: &str) -> String {
         .collect()
 }
 
-pub async fn build_system_prompt(storage: &DatabaseStorage) -> Result<String> {
-    let campaigns = storage.get_campaigns().await?;
-    let contacts = storage.get_contacts().await?;
-    let templates = storage.get_templates().await?;
-    let analytics = storage.get_analytics().await?;
+pub fn build_system_prompt(conn: &Connection) -> Result<String> {
+    let campaigns = repo::campaigns(conn)?;
+    let contact_lists = repo::contact_lists(conn)?;
+    let templates = repo::templates(conn)?;
+    let analytics = repo::all_analytics(conn)?;
 
     let mut context = String::new();
 
     // Campaigns summary
-    context.push_str(&format!(
-        "\n### Campaigns ({})\n",
-        campaigns.campaigns.len()
-    ));
-    for c in &campaigns.campaigns {
+    context.push_str(&format!("\n### Campaigns ({})\n", campaigns.len()));
+    for c in &campaigns {
         context.push_str(&format!(
             "- {} | Status: {:?} | Subject: {} | Lists: {}\n",
             sanitize_for_prompt(&c.name),
@@ -38,11 +36,8 @@ pub async fn build_system_prompt(storage: &DatabaseStorage) -> Result<String> {
     }
 
     // Contact lists summary
-    context.push_str(&format!(
-        "\n### Contact Lists ({})\n",
-        contacts.contact_lists.len()
-    ));
-    for l in &contacts.contact_lists {
+    context.push_str(&format!("\n### Contact Lists ({})\n", contact_lists.len()));
+    for l in &contact_lists {
         context.push_str(&format!(
             "- {} | {} contacts\n",
             sanitize_for_prompt(&l.name),
@@ -50,19 +45,12 @@ pub async fn build_system_prompt(storage: &DatabaseStorage) -> Result<String> {
         ));
     }
 
-    let total_contacts = contacts
-        .contact_lists
-        .iter()
-        .map(|l| l.contact_count)
-        .sum::<usize>();
+    let total_contacts = contact_lists.iter().map(|l| l.contact_count).sum::<usize>();
     context.push_str(&format!("Total contacts: {}\n", total_contacts));
 
     // Templates summary
-    context.push_str(&format!(
-        "\n### Templates ({})\n",
-        templates.templates.len()
-    ));
-    for t in &templates.templates {
+    context.push_str(&format!("\n### Templates ({})\n", templates.len()));
+    for t in &templates {
         context.push_str(&format!(
             "- {} | Subject: {}\n",
             sanitize_for_prompt(&t.name),
@@ -71,11 +59,10 @@ pub async fn build_system_prompt(storage: &DatabaseStorage) -> Result<String> {
     }
 
     // Analytics summary
-    if !analytics.campaign_analytics.is_empty() {
+    if !analytics.is_empty() {
         context.push_str("\n### Analytics\n");
-        for a in &analytics.campaign_analytics {
+        for a in &analytics {
             let campaign_name = campaigns
-                .campaigns
                 .iter()
                 .find(|c| c.id == a.campaign_id)
                 .map(|c| sanitize_for_prompt(&c.name))

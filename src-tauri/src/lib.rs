@@ -2,18 +2,12 @@ mod agent;
 mod database;
 mod email;
 
-use database::{commands::*, storage::DatabaseStorage};
-use std::sync::Arc;
+use database::{commands::*, db::Db};
+use tauri::Manager;
 use tauri_plugin_log::{Target, TargetKind, TimezoneStrategy};
-use tokio::sync::Mutex;
-
-type DatabaseState = Arc<Mutex<DatabaseStorage>>;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let storage = DatabaseStorage::new().expect("Failed to initialize database storage");
-    let storage_state: DatabaseState = Arc::new(Mutex::new(storage));
-
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -30,9 +24,13 @@ pub fn run() {
                 .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
                 .build(),
         )
-        .manage(storage_state)
+        .setup(|app| {
+            // Opened here so a failure reaches the log file.
+            let db = Db::open().inspect_err(|e| log::error!("Failed to open database: {e:#}"))?;
+            app.manage(db);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
-            init_database,
             get_campaigns,
             get_campaign_by_id,
             create_campaign,

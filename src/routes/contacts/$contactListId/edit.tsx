@@ -116,6 +116,11 @@ function EditContactList() {
 
       const newContact = await DatabaseService.createContact(createRequest)
 
+      if (contacts.some(c => c.id === newContact.id)) {
+        toast.info(`${newContact.email} is already in this list`)
+        return
+      }
+
       // Add to local state
       setContacts(prev => [...prev, newContact])
 
@@ -143,7 +148,7 @@ function EditContactList() {
 
   const handleDeleteContact = async (contactId: string, contactEmail: string) => {
     try {
-      await DatabaseService.deleteContact(contactId)
+      await DatabaseService.deleteContact(contactId, contactListId)
 
       // Remove from local state
       setContacts(prev => prev.filter(c => c.id !== contactId))

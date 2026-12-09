@@ -4,12 +4,12 @@ use aws_credential_types::Credentials;
 use aws_sdk_sesv2::types::{EventDestinationDefinition, EventType as SesEventType, SnsDestination};
 use aws_sdk_sns::Client as SnsClient;
 use aws_sdk_sqs::Client as SqsClient;
-use chrono::Utc;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::database::models::{ContactStatus, SuppressedEmail, SuppressionReason};
-use crate::database::storage::DatabaseStorage;
+use crate::database::db::Db;
+use crate::database::models::{ContactStatus, EventType, SuppressionReason};
+use crate::database::repo;
 
 const CONFIG_SET_NAME: &str = "mailfleet-tracking";
 const SNS_TOPIC_NAME: &str = "mailfleet-ses-events";
@@ -168,7 +168,7 @@ pub struct TrackingConfig {
 
 /// Poll SQS for SES events and update analytics
 pub async fn poll_events(
-    storage: &DatabaseStorage,
+    db: &Db,
     access_key: &str,
     secret_key: &str,
     region: &str,
@@ -196,108 +196,62 @@ pub async fn poll_events(
         return Ok(0);
     }
 
-    let mut analytics_data = storage.get_analytics().await?;
-    let mut contacts_data = storage.get_contacts().await?;
-    let mut suppression_data = storage.get_suppression().await?;
-    let mut processed = 0u32;
-    let mut contacts_changed = false;
-    let mut suppression_changed = false;
-
+    // (campaign, event, recipient) for each message that parses
+    let mut events: Vec<(Uuid, EventType, Option<String>)> = Vec::new();
     for msg in messages {
-        let body = msg.body().unwrap_or("");
-
         // SNS wraps the SES event in a notification envelope
-        if let Ok(sns_notification) = serde_json::from_str::<SnsNotification>(body) {
-            if let Ok(ses_event) = serde_json::from_str::<SesEvent>(&sns_notification.message) {
-                let campaign_id_str = ses_event
-                    .mail
-                    .tags
-                    .as_ref()
-                    .and_then(|t| t.get("mailfleet-campaign-id"))
-                    .and_then(|v| v.first())
-                    .cloned();
+        let Ok(sns_notification) =
+            serde_json::from_str::<SnsNotification>(msg.body().unwrap_or(""))
+        else {
+            continue;
+        };
+        let Ok(ses_event) = serde_json::from_str::<SesEvent>(&sns_notification.message) else {
+            continue;
+        };
+        let event_type = match ses_event.event_type.as_str() {
+            "Delivery" => EventType::Delivered,
+            "Open" => EventType::Opened,
+            "Click" => EventType::Clicked,
+            "Bounce" => EventType::Bounced,
+            "Complaint" => EventType::Complained,
+            _ => continue,
+        };
+        let campaign_id = ses_event
+            .mail
+            .tags
+            .as_ref()
+            .and_then(|t| t.get("mailfleet-campaign-id"))
+            .and_then(|v| v.first())
+            .and_then(|id| Uuid::parse_str(id).ok());
+        if let Some(campaign_id) = campaign_id {
+            let recipient = ses_event.mail.destination.first().cloned();
+            events.push((campaign_id, event_type, recipient));
+        }
+    }
 
-                let recipient_email = ses_event.mail.destination.first().cloned();
-
-                if let Some(cid) = campaign_id_str {
-                    if let Ok(campaign_uuid) = Uuid::parse_str(&cid) {
-                        let entry = analytics_data
-                            .campaign_analytics
-                            .iter_mut()
-                            .find(|a| a.campaign_id == campaign_uuid);
-
-                        if let Some(analytics) = entry {
-                            match ses_event.event_type.as_str() {
-                                "Delivery" => analytics.delivered += 1,
-                                "Open" => analytics.opened += 1,
-                                "Click" => analytics.clicked += 1,
-                                "Bounce" => {
-                                    analytics.bounced += 1;
-                                    // Auto-suppress bounced email
-                                    if let Some(ref email) = recipient_email {
-                                        let email_lower = email.to_lowercase();
-                                        // Update contact status
-                                        for contact in &mut contacts_data.contacts {
-                                            if contact.email.to_lowercase() == email_lower {
-                                                contact.status = ContactStatus::Bounced;
-                                                contacts_changed = true;
-                                            }
-                                        }
-                                        // Add to suppression list
-                                        if !suppression_data
-                                            .suppressed_emails
-                                            .iter()
-                                            .any(|s| s.email.to_lowercase() == email_lower)
-                                        {
-                                            suppression_data.suppressed_emails.push(
-                                                SuppressedEmail {
-                                                    email: email_lower,
-                                                    reason: SuppressionReason::Bounced,
-                                                    timestamp: Utc::now(),
-                                                    campaign_id: Some(campaign_uuid),
-                                                },
-                                            );
-                                            suppression_changed = true;
-                                        }
-                                    }
-                                }
-                                "Complaint" => {
-                                    analytics.complained += 1;
-                                    if let Some(ref email) = recipient_email {
-                                        let email_lower = email.to_lowercase();
-                                        for contact in &mut contacts_data.contacts {
-                                            if contact.email.to_lowercase() == email_lower {
-                                                contact.status = ContactStatus::Complained;
-                                                contacts_changed = true;
-                                            }
-                                        }
-                                        if !suppression_data
-                                            .suppressed_emails
-                                            .iter()
-                                            .any(|s| s.email.to_lowercase() == email_lower)
-                                        {
-                                            suppression_data.suppressed_emails.push(
-                                                SuppressedEmail {
-                                                    email: email_lower,
-                                                    reason: SuppressionReason::Complained,
-                                                    timestamp: Utc::now(),
-                                                    campaign_id: Some(campaign_uuid),
-                                                },
-                                            );
-                                            suppression_changed = true;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                            processed += 1;
-                        }
-                    }
+    // Save before deleting from the queue, so a failed save loses nothing.
+    let processed = db.with(|conn| {
+        let mut processed = 0u32;
+        for (campaign_id, event_type, recipient) in &events {
+            if !repo::count_event(conn, *campaign_id, event_type)? {
+                continue;
+            }
+            processed += 1;
+            let suppression = match event_type {
+                EventType::Bounced => Some((ContactStatus::Bounced, SuppressionReason::Bounced)),
+                EventType::Complained => {
+                    Some((ContactStatus::Complained, SuppressionReason::Complained))
                 }
+                _ => None,
+            };
+            if let (Some((status, reason)), Some(email)) = (suppression, recipient) {
+                repo::suppress(conn, email, &status, &reason, *campaign_id)?;
             }
         }
+        Ok(processed)
+    })?;
 
-        // Delete message from queue
+    for msg in messages {
         if let Some(receipt) = msg.receipt_handle() {
             let _ = sqs
                 .delete_message()
@@ -306,16 +260,6 @@ pub async fn poll_events(
                 .send()
                 .await;
         }
-    }
-
-    if processed > 0 {
-        storage.save_analytics(&analytics_data).await?;
-    }
-    if contacts_changed {
-        storage.save_contacts(&contacts_data).await?;
-    }
-    if suppression_changed {
-        storage.save_suppression(&suppression_data).await?;
     }
 
     Ok(processed)

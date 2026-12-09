@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use log::{error, info};
+use rusqlite::Connection;
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::database::models::*;
-use crate::database::storage::DatabaseStorage;
+use crate::database::repo;
 use crate::email::ses;
 
 #[derive(Debug, Clone, Serialize)]
@@ -20,19 +21,10 @@ fn sanitize_header(s: &str) -> String {
     s.replace(['\r', '\n'], "")
 }
 
-/// Load all data needed for sending, validate, update status to Sending.
-/// Returns the data needed for the send loop. Storage lock can be released after this.
-pub async fn prepare_campaign(
-    storage: &DatabaseStorage,
-    campaign_id: Uuid,
-) -> Result<PreparedCampaign> {
-    let mut campaigns_data = storage.get_campaigns().await?;
-    let campaign = campaigns_data
-        .campaigns
-        .iter()
-        .find(|c| c.id == campaign_id)
-        .context("Campaign not found")?
-        .clone();
+/// Loads everything needed for sending, validates it, and marks the campaign
+/// as Sending. Runs in one transaction.
+pub fn prepare_campaign(conn: &Connection, campaign_id: Uuid) -> Result<PreparedCampaign> {
+    let mut campaign = repo::campaign(conn, campaign_id)?.context("Campaign not found")?;
 
     match campaign.status {
         CampaignStatus::Draft | CampaignStatus::Scheduled | CampaignStatus::Paused => {}
@@ -54,71 +46,33 @@ pub async fn prepare_campaign(
         anyhow::bail!("Campaign has no contact lists assigned");
     }
 
-    let settings = storage.get_settings().await?;
+    let settings = repo::settings(conn)?;
     let access_key = settings
         .ses_settings
         .access_key_id
-        .clone()
         .context("AWS SES Access Key not configured")?;
     let secret_key = settings
         .ses_settings
         .secret_access_key
-        .clone()
         .context("AWS SES Secret Key not configured")?;
-    let region = settings.ses_settings.region.clone();
-    let config_set = settings.ses_settings.tracking_config_set.clone();
+    let region = settings.ses_settings.region;
+    let config_set = settings.ses_settings.tracking_config_set;
 
-    let contacts_data = storage.get_contacts().await?;
-    let suppression_data = storage.get_suppression().await?;
-    let suppressed_emails: std::collections::HashSet<String> = suppression_data
-        .suppressed_emails
-        .iter()
-        .map(|s| s.email.to_lowercase())
-        .collect();
-
-    let mut seen_emails = std::collections::HashSet::new();
-    let mut contacts_to_send: Vec<Contact> = Vec::new();
-
-    for contact in &contacts_data.contacts {
-        let in_assigned_list = contact
-            .list_ids
-            .iter()
-            .any(|lid| campaign.contact_list_ids.contains(lid));
-
-        if !in_assigned_list || !matches!(contact.status, ContactStatus::Active) {
-            continue;
-        }
-
-        let email_lower = contact.email.to_lowercase();
-        if suppressed_emails.contains(&email_lower) {
-            continue;
-        }
-
-        if seen_emails.insert(email_lower) {
-            contacts_to_send.push(contact.clone());
-        }
-    }
-
+    let contacts = repo::campaign_recipients(conn, campaign_id)?;
     info!(
         "Campaign {}: {} contacts to send",
         campaign_id,
-        contacts_to_send.len()
+        contacts.len()
     );
 
-    // Update status to Sending
-    if let Some(c) = campaigns_data
-        .campaigns
-        .iter_mut()
-        .find(|c| c.id == campaign_id)
-    {
-        c.status = CampaignStatus::Sending;
-        c.updated_at = Utc::now();
-    }
-    storage.save_campaigns(&campaigns_data).await?;
+    let before_send = campaign.clone();
+    campaign.status = CampaignStatus::Sending;
+    campaign.updated_at = Utc::now();
+    repo::save_campaign(conn, &campaign)?;
 
     Ok(PreparedCampaign {
-        campaign,
-        contacts: contacts_to_send,
+        campaign: before_send,
+        contacts,
         access_key,
         secret_key,
         region,
@@ -230,51 +184,4 @@ pub async fn execute_send(
     }
 
     Ok((result, analytics_events))
-}
-
-/// Save results back to storage — re-acquires data from disk.
-pub async fn finalize_campaign(
-    storage: &DatabaseStorage,
-    campaign_id: Uuid,
-    result: &CampaignSendResult,
-    analytics_events: Vec<AnalyticsEvent>,
-) -> Result<()> {
-    // Update campaign status
-    let mut campaigns_data = storage.get_campaigns().await?;
-    if let Some(c) = campaigns_data
-        .campaigns
-        .iter_mut()
-        .find(|c| c.id == campaign_id)
-    {
-        c.status = CampaignStatus::Sent;
-        c.updated_at = Utc::now();
-    }
-    storage.save_campaigns(&campaigns_data).await?;
-
-    // Update analytics
-    let mut analytics_data = storage.get_analytics().await?;
-    let analytics_entry = analytics_data
-        .campaign_analytics
-        .iter_mut()
-        .find(|a| a.campaign_id == campaign_id);
-
-    if let Some(entry) = analytics_entry {
-        entry.sent += result.sent;
-        entry.events.extend(analytics_events);
-    } else {
-        analytics_data.campaign_analytics.push(CampaignAnalytics {
-            campaign_id,
-            sent: result.sent,
-            delivered: 0,
-            opened: 0,
-            clicked: 0,
-            bounced: result.errors.len() as u32,
-            complained: 0,
-            unsubscribed: 0,
-            events: analytics_events,
-        });
-    }
-    storage.save_analytics(&analytics_data).await?;
-
-    Ok(())
 }

@@ -21,11 +21,6 @@ import type {
 } from '../types/database';
 
 export class DatabaseService {
-  // Initialize database
-  static async initDatabase(): Promise<void> {
-    return invoke('init_database');
-  }
-
   // Campaign operations
   static async getCampaigns(): Promise<Campaign[]> {
     return invoke('get_campaigns');
@@ -100,8 +95,9 @@ export class DatabaseService {
     });
   }
 
-  static async deleteContact(id: string): Promise<void> {
-    return invoke('delete_contact', { id });
+  // With listId, removes the contact from that list only.
+  static async deleteContact(id: string, listId?: string): Promise<void> {
+    return invoke('delete_contact', { id, listId });
   }
 
   // Template operations

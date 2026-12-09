@@ -22,7 +22,6 @@ function Dashboard() {
   useEffect(() => {
     async function initializeAndLoadData() {
       try {
-        await DatabaseService.initDatabase()
         const [campaignsData, contactListsData, templatesData] = await Promise.all([
           DatabaseService.getCampaigns(),
           DatabaseService.getContactLists(),

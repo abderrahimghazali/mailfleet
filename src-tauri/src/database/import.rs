@@ -1,7 +1,8 @@
 use crate::agent::models::AgentSessionsData;
 use crate::database::models::*;
-use anyhow::{bail, Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::database::repo::{ts, variant};
+use anyhow::{Context, Result};
+use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -338,18 +339,6 @@ fn read_or_default<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Res
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e).with_context(|| format!("Failed to read {name}")),
-    }
-}
-
-fn ts(dt: &DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
-}
-
-/// The name of a unit enum variant, as serde writes it.
-fn variant<T: Serialize>(value: &T) -> Result<String> {
-    match serde_json::to_value(value)? {
-        serde_json::Value::String(name) => Ok(name),
-        other => bail!("Expected a unit enum variant, got {other}"),
     }
 }
 

@@ -1,6 +1,69 @@
-use anyhow::{bail, Context, Result};
+use crate::database::import;
+use anyhow::{anyhow, bail, Context, Result};
+use log::{info, warn};
 use rusqlite::{Connection, TransactionBehavior};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The app's single database connection.
+pub struct Db(Mutex<Connection>);
+
+impl Db {
+    /// Opens the database in the app data directory, creating or upgrading it,
+    /// and brings in data from the old JSON files the first time.
+    pub fn open() -> Result<Self> {
+        let dir = data_dir()?;
+        std::fs::create_dir_all(&dir).context("Failed to create data directory")?;
+        restrict(&dir, 0o700)?;
+
+        let path = dir.join("mailfleet.db");
+        let mut conn = open(&path)?;
+        restrict(&path, 0o600)?;
+
+        if let Some(report) = import::import_legacy_json(&mut conn, &dir)? {
+            info!("Imported legacy JSON data: {report:?}");
+        }
+        if let Err(e) = import::archive_legacy_json(&dir) {
+            warn!("Could not archive legacy JSON files: {e:#}");
+        }
+        Ok(Self(Mutex::new(conn)))
+    }
+
+    /// Runs `f` in a transaction that commits if it returns `Ok`. `f` is
+    /// synchronous, so the connection is never held across an await.
+    pub fn with<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        let mut conn = self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("Database lock poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+}
+
+fn data_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("MAILFLEET_DATA_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(dirs::data_dir()
+        .context("Could not find data directory")?
+        .join("mailfleet")
+        .join("data"))
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("Failed to set permissions on {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn restrict(_path: &Path, _mode: u32) -> Result<()> {
+    Ok(())
+}
 
 const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_initial.sql")];
 

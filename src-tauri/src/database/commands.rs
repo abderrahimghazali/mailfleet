@@ -1,54 +1,52 @@
-use anyhow::Result;
+use anyhow::{bail, Context};
 use chrono::Utc;
 use log::{error, info};
-use std::sync::Arc;
 use tauri::State;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::database::{models::*, storage::DatabaseStorage};
+use crate::database::{db::Db, models::*, repo};
 use crate::email::{self, sender::CampaignSendResult};
 use trust_dns_resolver::TokioAsyncResolver;
 
-type DatabaseState = Arc<Mutex<DatabaseStorage>>;
+fn err(e: anyhow::Error) -> String {
+    e.to_string()
+}
 
-#[tauri::command]
-pub async fn init_database(storage: State<'_, DatabaseState>) -> Result<(), String> {
-    let storage = storage.lock().await;
-    storage.init().await.map_err(|e| e.to_string())
+fn parse_id(id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(id).map_err(|e| e.to_string())
+}
+
+fn parse_status(status: &str) -> anyhow::Result<CampaignStatus> {
+    Ok(match status.to_lowercase().as_str() {
+        "draft" => CampaignStatus::Draft,
+        "scheduled" => CampaignStatus::Scheduled,
+        "sending" => CampaignStatus::Sending,
+        "sent" => CampaignStatus::Sent,
+        "paused" => CampaignStatus::Paused,
+        _ => bail!("Invalid status"),
+    })
 }
 
 // Campaign commands
 #[tauri::command]
-pub async fn get_campaigns(storage: State<'_, DatabaseState>) -> Result<Vec<Campaign>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_campaigns().await.map_err(|e| e.to_string())?;
-    Ok(data.campaigns)
+pub async fn get_campaigns(db: State<'_, Db>) -> Result<Vec<Campaign>, String> {
+    db.with(repo::campaigns).map_err(err)
 }
 
 #[tauri::command]
-pub async fn get_campaign_by_id(
-    storage: State<'_, DatabaseState>,
-    id: String,
-) -> Result<Option<Campaign>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_campaigns().await.map_err(|e| e.to_string())?;
-
-    let campaign_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    Ok(data.campaigns.into_iter().find(|c| c.id == campaign_id))
+pub async fn get_campaign_by_id(db: State<'_, Db>, id: String) -> Result<Option<Campaign>, String> {
+    let id = parse_id(&id)?;
+    db.with(|conn| repo::campaign(conn, id)).map_err(err)
 }
 
 #[tauri::command]
 pub async fn create_campaign(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     name: String,
     subject: String,
     from_email: String,
     from_name: String,
 ) -> Result<Campaign, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_campaigns().await.map_err(|e| e.to_string())?;
-
     let campaign = Campaign {
         id: Uuid::new_v4(),
         name,
@@ -66,30 +64,38 @@ pub async fn create_campaign(
             reply_to: None,
         },
     };
-
-    data.campaigns.push(campaign.clone());
-    storage
-        .save_campaigns(&data)
-        .await
-        .map_err(|e| e.to_string())?;
+    db.with(|conn| repo::save_campaign(conn, &campaign))
+        .map_err(err)?;
     Ok(campaign)
+}
+
+/// Loads a campaign, applies `change`, and saves it, in one transaction.
+fn change_campaign(
+    db: &Db,
+    id: &str,
+    change: impl FnOnce(&mut Campaign) -> anyhow::Result<()>,
+) -> Result<Campaign, String> {
+    let id = parse_id(id)?;
+    db.with(|conn| {
+        let mut campaign = repo::campaign(conn, id)?.context("Campaign not found")?;
+        change(&mut campaign)?;
+        campaign.updated_at = Utc::now();
+        repo::save_campaign(conn, &campaign)?;
+        repo::campaign(conn, id)?.context("Campaign not found")
+    })
+    .map_err(err)
 }
 
 #[tauri::command]
 pub async fn update_campaign(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     id: String,
     name: Option<String>,
     subject: Option<String>,
     content: Option<String>,
     status: Option<String>,
 ) -> Result<Campaign, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_campaigns().await.map_err(|e| e.to_string())?;
-
-    let campaign_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-
-    if let Some(campaign) = data.campaigns.iter_mut().find(|c| c.id == campaign_id) {
+    change_campaign(&db, &id, |campaign| {
         if let Some(name) = name {
             campaign.name = name;
         }
@@ -99,63 +105,31 @@ pub async fn update_campaign(
         if let Some(content) = content {
             campaign.content = Some(content);
         }
-        if let Some(status_str) = status {
-            campaign.status = match status_str.as_str() {
-                "draft" => CampaignStatus::Draft,
-                "scheduled" => CampaignStatus::Scheduled,
-                "sending" => CampaignStatus::Sending,
-                "sent" => CampaignStatus::Sent,
-                "paused" => CampaignStatus::Paused,
-                _ => return Err("Invalid status".to_string()),
-            };
+        if let Some(status) = status {
+            campaign.status = parse_status(&status)?;
         }
-        campaign.updated_at = Utc::now();
-
-        let updated_campaign = campaign.clone();
-        storage
-            .save_campaigns(&data)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(updated_campaign)
-    } else {
-        Err("Campaign not found".to_string())
-    }
+        Ok(())
+    })
 }
 
 #[tauri::command]
-pub async fn delete_campaign(storage: State<'_, DatabaseState>, id: String) -> Result<(), String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_campaigns().await.map_err(|e| e.to_string())?;
-
-    let campaign_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    data.campaigns.retain(|c| c.id != campaign_id);
-
-    storage
-        .save_campaigns(&data)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn delete_campaign(db: State<'_, Db>, id: String) -> Result<(), String> {
+    let id = parse_id(&id)?;
+    db.with(|conn| repo::delete_campaign(conn, id)).map_err(err)
 }
 
 // Contact List commands
 #[tauri::command]
-pub async fn get_contact_lists(
-    storage: State<'_, DatabaseState>,
-) -> Result<Vec<ContactList>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-    Ok(data.contact_lists)
+pub async fn get_contact_lists(db: State<'_, Db>) -> Result<Vec<ContactList>, String> {
+    db.with(repo::contact_lists).map_err(err)
 }
 
 #[tauri::command]
 pub async fn create_contact_list(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     name: String,
     description: String,
 ) -> Result<ContactList, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-
     let contact_list = ContactList {
         id: Uuid::new_v4(),
         name,
@@ -164,197 +138,115 @@ pub async fn create_contact_list(
         updated_at: Utc::now(),
         contact_count: 0,
     };
-
-    data.contact_lists.push(contact_list.clone());
-    storage
-        .save_contacts(&data)
-        .await
-        .map_err(|e| e.to_string())?;
+    db.with(|conn| repo::insert_contact_list(conn, &contact_list))
+        .map_err(err)?;
     Ok(contact_list)
 }
 
 #[tauri::command]
 pub async fn get_contact_list_by_id(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     id: String,
 ) -> Result<Option<ContactList>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-
-    let list_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    Ok(data.contact_lists.into_iter().find(|l| l.id == list_id))
+    let id = parse_id(&id)?;
+    db.with(|conn| repo::contact_list(conn, id)).map_err(err)
 }
 
 #[tauri::command]
 pub async fn update_contact_list(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     id: String,
     name: String,
     description: String,
 ) -> Result<ContactList, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-
-    let list_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-
-    if let Some(list) = data.contact_lists.iter_mut().find(|l| l.id == list_id) {
-        list.name = name;
-        list.description = description;
-        list.updated_at = Utc::now();
-
-        let updated_list = list.clone();
-
-        storage
-            .save_contacts(&data)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        Ok(updated_list)
-    } else {
-        Err("Contact list not found".to_string())
-    }
+    let id = parse_id(&id)?;
+    db.with(|conn| {
+        repo::update_contact_list(conn, id, &name, &description)?.context("Contact list not found")
+    })
+    .map_err(err)
 }
 
 #[tauri::command]
-pub async fn delete_contact_list(
-    storage: State<'_, DatabaseState>,
-    id: String,
-) -> Result<(), String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-
-    let list_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-
-    // Remove the contact list
-    let initial_len = data.contact_lists.len();
-    data.contact_lists.retain(|l| l.id != list_id);
-
-    if data.contact_lists.len() == initial_len {
-        return Err("Contact list not found".to_string());
-    }
-
-    // Remove the list ID from all contacts
-    for contact in &mut data.contacts {
-        contact
-            .list_ids
-            .retain(|&list_id_ref| list_id_ref != list_id);
-    }
-
-    storage
-        .save_contacts(&data)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn delete_contact_list(db: State<'_, Db>, id: String) -> Result<(), String> {
+    let id = parse_id(&id)?;
+    db.with(|conn| {
+        if !repo::delete_contact_list(conn, id)? {
+            bail!("Contact list not found");
+        }
+        Ok(())
+    })
+    .map_err(err)
 }
 
 #[tauri::command]
 pub async fn get_contacts_by_list_id(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     list_id: String,
 ) -> Result<Vec<Contact>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-
-    let list_uuid = Uuid::parse_str(&list_id).map_err(|e| e.to_string())?;
-    let filtered_contacts: Vec<Contact> = data
-        .contacts
-        .into_iter()
-        .filter(|contact| contact.list_ids.contains(&list_uuid))
-        .collect();
-
-    Ok(filtered_contacts)
+    let list_id = parse_id(&list_id)?;
+    db.with(|conn| repo::contacts_in_list(conn, list_id))
+        .map_err(err)
 }
 
+/// With `list_id`, removes the contact from that list only, deleting the
+/// contact when it is in no other list. Without it, deletes the contact.
 #[tauri::command]
-pub async fn delete_contact(storage: State<'_, DatabaseState>, id: String) -> Result<(), String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-    let contact_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-
-    // Remove the contact
-    let initial_len = data.contacts.len();
-    data.contacts.retain(|c| c.id != contact_id);
-
-    if data.contacts.len() == initial_len {
-        return Err("Contact not found".to_string());
-    }
-
-    // Update contact counts for all lists
-    for list in &mut data.contact_lists {
-        let contacts_in_list = data
-            .contacts
-            .iter()
-            .filter(|c| c.list_ids.contains(&list.id))
-            .count();
-        list.contact_count = contacts_in_list;
-    }
-
-    storage
-        .save_contacts(&data)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(())
+pub async fn delete_contact(
+    db: State<'_, Db>,
+    id: String,
+    list_id: Option<String>,
+) -> Result<(), String> {
+    let id = parse_id(&id)?;
+    let list_id = list_id.as_deref().map(parse_id).transpose()?;
+    db.with(|conn| {
+        if !repo::remove_contact(conn, id, list_id)? {
+            bail!("Contact not found");
+        }
+        Ok(())
+    })
+    .map_err(err)
 }
 
 // Contact commands
+/// Adds the address to the list. A contact is one address, so if it already
+/// exists it is added to this list rather than duplicated.
 #[tauri::command]
 pub async fn create_contact(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     email: String,
     first_name: Option<String>,
     last_name: Option<String>,
     list_id: String,
 ) -> Result<Contact, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-
-    let list_uuid = Uuid::parse_str(&list_id).map_err(|e| e.to_string())?;
-
-    let contact = Contact {
-        id: Uuid::new_v4(),
-        email,
-        first_name,
-        last_name,
-        list_ids: vec![list_uuid],
-        status: ContactStatus::Active,
-        created_at: Utc::now(),
-        custom_fields: std::collections::HashMap::new(),
-    };
-
-    data.contacts.push(contact.clone());
-
-    // Update contact count in the list
-    if let Some(list) = data.contact_lists.iter_mut().find(|l| l.id == list_uuid) {
-        list.contact_count += 1;
-    }
-
-    storage
-        .save_contacts(&data)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(contact)
+    let list_id = parse_id(&list_id)?;
+    db.with(|conn| {
+        repo::contact_list(conn, list_id)?.context("Contact list not found")?;
+        repo::add_to_list(
+            conn,
+            list_id,
+            &email,
+            first_name.as_deref(),
+            last_name.as_deref(),
+        )?;
+        repo::contact_by_email(conn, &email)?.context("Contact not found")
+    })
+    .map_err(err)
 }
 
 // Template commands
 #[tauri::command]
-pub async fn get_templates(storage: State<'_, DatabaseState>) -> Result<Vec<Template>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_templates().await.map_err(|e| e.to_string())?;
-    Ok(data.templates)
+pub async fn get_templates(db: State<'_, Db>) -> Result<Vec<Template>, String> {
+    db.with(repo::templates).map_err(err)
 }
 
 #[tauri::command]
 pub async fn create_template(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     name: String,
     subject: String,
     html_content: String,
     text_content: Option<String>,
 ) -> Result<Template, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_templates().await.map_err(|e| e.to_string())?;
-
     let template = Template {
         id: Uuid::new_v4(),
         name,
@@ -364,30 +256,23 @@ pub async fn create_template(
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
-
-    data.templates.push(template.clone());
-    storage
-        .save_templates(&data)
-        .await
-        .map_err(|e| e.to_string())?;
+    db.with(|conn| repo::save_template(conn, &template))
+        .map_err(err)?;
     Ok(template)
 }
 
 #[tauri::command]
 pub async fn update_template(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     id: String,
     name: Option<String>,
     subject: Option<String>,
     html_content: Option<String>,
     text_content: Option<String>,
 ) -> Result<Template, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_templates().await.map_err(|e| e.to_string())?;
-
-    let template_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-
-    if let Some(template) = data.templates.iter_mut().find(|t| t.id == template_id) {
+    let id = parse_id(&id)?;
+    db.with(|conn| {
+        let mut template = repo::template(conn, id)?.context("Template not found")?;
         if let Some(name) = name {
             template.name = name;
         }
@@ -401,29 +286,22 @@ pub async fn update_template(
             template.text_content = Some(text_content);
         }
         template.updated_at = Utc::now();
-
-        let updated_template = template.clone();
-        storage
-            .save_templates(&data)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(updated_template)
-    } else {
-        Err("Template not found".to_string())
-    }
+        repo::save_template(conn, &template)?;
+        Ok(template)
+    })
+    .map_err(err)
 }
 
 // Settings commands
 #[tauri::command]
-pub async fn get_settings(storage: State<'_, DatabaseState>) -> Result<Settings, String> {
-    let storage = storage.lock().await;
-    storage.get_settings().await.map_err(|e| e.to_string())
+pub async fn get_settings(db: State<'_, Db>) -> Result<Settings, String> {
+    db.with(repo::settings).map_err(err)
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn update_settings(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     ses_access_key: Option<String>,
     ses_secret_key: Option<String>,
     ses_region: Option<String>,
@@ -435,180 +313,138 @@ pub async fn update_settings(
     ai_model: Option<String>,
     ai_custom_endpoint: Option<String>,
 ) -> Result<Settings, String> {
-    let storage = storage.lock().await;
-    let mut settings = storage.get_settings().await.map_err(|e| e.to_string())?;
+    db.with(|conn| {
+        let mut settings = repo::settings(conn)?;
 
-    if let Some(access_key) = ses_access_key {
-        settings.ses_settings.access_key_id = Some(access_key);
-    }
-    if let Some(secret_key) = ses_secret_key {
-        settings.ses_settings.secret_access_key = Some(secret_key);
-    }
-    if let Some(region) = ses_region {
-        settings.ses_settings.region = region;
-    }
-    if let Some(email) = default_from_email {
-        settings.app_settings.default_from_email = Some(email);
-    }
-    if let Some(name) = default_from_name {
-        settings.app_settings.default_from_name = Some(name);
-    }
-    if let Some(theme_str) = theme {
-        settings.app_settings.theme = match theme_str.as_str() {
-            "dark" => Theme::Dark,
-            _ => Theme::Light,
-        };
-    }
-    if let Some(provider) = ai_provider {
-        settings.ai_settings.provider = match provider.as_str() {
-            "ClaudeCode" => crate::agent::models::AIProvider::ClaudeCode,
-            "OpenAI" => crate::agent::models::AIProvider::OpenAI,
-            "Custom" => crate::agent::models::AIProvider::Custom,
-            _ => crate::agent::models::AIProvider::Anthropic,
-        };
-    }
-    if let Some(key) = ai_api_key {
-        settings.ai_settings.api_key = if key.is_empty() { None } else { Some(key) };
-    }
-    if let Some(model) = ai_model {
-        settings.ai_settings.model = model;
-    }
-    if let Some(endpoint) = ai_custom_endpoint {
-        settings.ai_settings.custom_endpoint = if endpoint.is_empty() {
-            None
-        } else {
-            Some(endpoint)
-        };
-    }
+        if let Some(access_key) = ses_access_key {
+            settings.ses_settings.access_key_id = Some(access_key);
+        }
+        if let Some(secret_key) = ses_secret_key {
+            settings.ses_settings.secret_access_key = Some(secret_key);
+        }
+        if let Some(region) = ses_region {
+            settings.ses_settings.region = region;
+        }
+        if let Some(email) = default_from_email {
+            settings.app_settings.default_from_email = Some(email);
+        }
+        if let Some(name) = default_from_name {
+            settings.app_settings.default_from_name = Some(name);
+        }
+        if let Some(theme_str) = theme {
+            settings.app_settings.theme = match theme_str.as_str() {
+                "dark" => Theme::Dark,
+                _ => Theme::Light,
+            };
+        }
+        if let Some(provider) = ai_provider {
+            settings.ai_settings.provider = match provider.as_str() {
+                "ClaudeCode" => crate::agent::models::AIProvider::ClaudeCode,
+                "OpenAI" => crate::agent::models::AIProvider::OpenAI,
+                "Custom" => crate::agent::models::AIProvider::Custom,
+                _ => crate::agent::models::AIProvider::Anthropic,
+            };
+        }
+        if let Some(key) = ai_api_key {
+            settings.ai_settings.api_key = if key.is_empty() { None } else { Some(key) };
+        }
+        if let Some(model) = ai_model {
+            settings.ai_settings.model = model;
+        }
+        if let Some(endpoint) = ai_custom_endpoint {
+            settings.ai_settings.custom_endpoint = if endpoint.is_empty() {
+                None
+            } else {
+                Some(endpoint)
+            };
+        }
 
-    storage
-        .save_settings(&settings)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(settings)
+        repo::save_settings(conn, &settings)?;
+        Ok(settings)
+    })
+    .map_err(err)
 }
 
 // Analytics commands
 #[tauri::command]
 pub async fn get_campaign_analytics(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     campaign_id: String,
 ) -> Result<Option<CampaignAnalytics>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_analytics().await.map_err(|e| e.to_string())?;
-
-    let campaign_uuid = Uuid::parse_str(&campaign_id).map_err(|e| e.to_string())?;
-
-    Ok(data
-        .campaign_analytics
-        .into_iter()
-        .find(|a| a.campaign_id == campaign_uuid))
+    let campaign_id = parse_id(&campaign_id)?;
+    db.with(|conn| repo::campaign_analytics(conn, campaign_id))
+        .map_err(err)
 }
 
 #[tauri::command]
-pub async fn get_all_analytics(
-    storage: State<'_, DatabaseState>,
-) -> Result<Vec<CampaignAnalytics>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_analytics().await.map_err(|e| e.to_string())?;
-    Ok(data.campaign_analytics)
+pub async fn get_all_analytics(db: State<'_, Db>) -> Result<Vec<CampaignAnalytics>, String> {
+    db.with(repo::all_analytics).map_err(err)
 }
 
 // Template commands
 #[tauri::command]
-pub async fn get_template_by_id(
-    storage: State<'_, DatabaseState>,
-    id: String,
-) -> Result<Option<Template>, String> {
-    let storage = storage.lock().await;
-    let data = storage.get_templates().await.map_err(|e| e.to_string())?;
-    let template_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    Ok(data.templates.into_iter().find(|t| t.id == template_id))
+pub async fn get_template_by_id(db: State<'_, Db>, id: String) -> Result<Option<Template>, String> {
+    let id = parse_id(&id)?;
+    db.with(|conn| repo::template(conn, id)).map_err(err)
 }
 
 #[tauri::command]
-pub async fn delete_template(storage: State<'_, DatabaseState>, id: String) -> Result<(), String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_templates().await.map_err(|e| e.to_string())?;
-    let template_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    data.templates.retain(|t| t.id != template_id);
-    storage
-        .save_templates(&data)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn delete_template(db: State<'_, Db>, id: String) -> Result<(), String> {
+    let id = parse_id(&id)?;
+    db.with(|conn| repo::delete_template(conn, id)).map_err(err)
 }
 
 // Campaign enhancement commands
 #[tauri::command]
 pub async fn update_campaign_contact_lists(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     id: String,
     list_ids: Vec<String>,
 ) -> Result<Campaign, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_campaigns().await.map_err(|e| e.to_string())?;
-    let campaign_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-
-    let parsed_ids: Vec<Uuid> = list_ids
+    let list_ids = list_ids
         .iter()
-        .map(|s| Uuid::parse_str(s))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-
-    if let Some(campaign) = data.campaigns.iter_mut().find(|c| c.id == campaign_id) {
-        campaign.contact_list_ids = parsed_ids;
-        campaign.updated_at = Utc::now();
-        let updated = campaign.clone();
-        storage
-            .save_campaigns(&data)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(updated)
-    } else {
-        Err("Campaign not found".to_string())
-    }
+        .map(|s| parse_id(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    change_campaign(&db, &id, |campaign| {
+        campaign.contact_list_ids = list_ids;
+        Ok(())
+    })
 }
 
 #[tauri::command]
 pub async fn update_campaign_status(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     id: String,
     status: String,
     scheduled_at: Option<String>,
 ) -> Result<Campaign, String> {
-    let storage = storage.lock().await;
-    let mut data = storage.get_campaigns().await.map_err(|e| e.to_string())?;
-    let campaign_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-
-    if let Some(campaign) = data.campaigns.iter_mut().find(|c| c.id == campaign_id) {
-        campaign.status = match status.to_lowercase().as_str() {
-            "draft" => CampaignStatus::Draft,
-            "scheduled" => CampaignStatus::Scheduled,
-            "sending" => CampaignStatus::Sending,
-            "sent" => CampaignStatus::Sent,
-            "paused" => CampaignStatus::Paused,
-            _ => return Err("Invalid status".to_string()),
-        };
-
-        if let Some(ref at) = scheduled_at {
+    change_campaign(&db, &id, |campaign| {
+        campaign.status = parse_status(&status)?;
+        if let Some(at) = scheduled_at {
             campaign.scheduled_at = Some(
-                chrono::DateTime::parse_from_rfc3339(at)
-                    .map_err(|e| format!("Invalid date: {}", e))?
+                chrono::DateTime::parse_from_rfc3339(&at)
+                    .map_err(|e| anyhow::anyhow!("Invalid date: {}", e))?
                     .with_timezone(&Utc),
             );
         }
+        Ok(())
+    })
+}
 
-        campaign.updated_at = Utc::now();
-        let updated = campaign.clone();
-        storage
-            .save_campaigns(&data)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(updated)
-    } else {
-        Err("Campaign not found".to_string())
-    }
+/// The stored SES access key, secret key and settings.
+fn ses_credentials(db: &Db) -> Result<(String, String, Settings), String> {
+    let settings = db.with(repo::settings).map_err(err)?;
+    let access_key = settings
+        .ses_settings
+        .access_key_id
+        .clone()
+        .ok_or("AWS SES Access Key not configured")?;
+    let secret_key = settings
+        .ses_settings
+        .secret_access_key
+        .clone()
+        .ok_or("AWS SES Secret Key not configured")?;
+    Ok((access_key, secret_key, settings))
 }
 
 // SES commands
@@ -635,29 +471,17 @@ pub async fn verify_ses_credentials(
 
 #[tauri::command]
 pub async fn send_test_email(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     to: String,
     subject: String,
     html_content: String,
     from_email: String,
     from_name: String,
 ) -> Result<String, String> {
-    let storage = storage.lock().await;
-    let settings = storage.get_settings().await.map_err(|e| e.to_string())?;
-
-    let access_key = settings
-        .ses_settings
-        .access_key_id
-        .as_ref()
-        .ok_or("AWS SES Access Key not configured")?;
-    let secret_key = settings
-        .ses_settings
-        .secret_access_key
-        .as_ref()
-        .ok_or("AWS SES Secret Key not configured")?;
+    let (access_key, secret_key, settings) = ses_credentials(&db)?;
 
     let client =
-        email::ses::build_ses_client(access_key, secret_key, &settings.ses_settings.region)
+        email::ses::build_ses_client(&access_key, &secret_key, &settings.ses_settings.region)
             .await
             .map_err(|e| format!("Failed to build SES client: {}", e))?;
 
@@ -687,40 +511,37 @@ pub async fn send_test_email(
 
 #[tauri::command]
 pub async fn send_campaign(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     campaign_id: String,
 ) -> Result<CampaignSendResult, String> {
     info!("Sending campaign {}", campaign_id);
-    let campaign_uuid = Uuid::parse_str(&campaign_id).map_err(|e| e.to_string())?;
+    let campaign_uuid = parse_id(&campaign_id)?;
 
-    // Phase 1: Load data and set status to Sending (hold lock briefly)
-    let prepared = {
-        let s = storage.lock().await;
-        email::sender::prepare_campaign(&s, campaign_uuid)
-            .await
-            .map_err(|e| {
-                error!("Campaign prepare failed: {}", e);
-                format!("Campaign send failed: {}", e)
-            })?
-        // lock released here
-    };
+    let prepared = db
+        .with(|conn| email::sender::prepare_campaign(conn, campaign_uuid))
+        .map_err(|e| {
+            error!("Campaign prepare failed: {}", e);
+            format!("Campaign send failed: {}", e)
+        })?;
 
-    // Phase 2: Send emails (NO lock held — UI stays responsive)
     let (result, analytics_events) = email::sender::execute_send(&prepared).await.map_err(|e| {
         error!("Campaign send failed: {}", e);
         format!("Campaign send failed: {}", e)
     })?;
 
-    // Phase 3: Save results (hold lock briefly)
-    {
-        let s = storage.lock().await;
-        email::sender::finalize_campaign(&s, campaign_uuid, &result, analytics_events)
-            .await
-            .map_err(|e| {
-                error!("Campaign finalize failed: {}", e);
-                format!("Failed to save campaign results: {}", e)
-            })?;
-    }
+    db.with(|conn| {
+        repo::record_send(
+            conn,
+            campaign_uuid,
+            result.sent,
+            result.errors.len() as u32,
+            &analytics_events,
+        )
+    })
+    .map_err(|e| {
+        error!("Campaign finalize failed: {}", e);
+        format!("Failed to save campaign results: {}", e)
+    })?;
 
     info!(
         "Campaign {} complete: {} sent, {} errors",
@@ -734,14 +555,13 @@ pub async fn send_campaign(
 // CSV Import
 #[tauri::command]
 pub async fn import_contacts_csv(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     file_path: String,
     list_id: String,
     column_mapping: String,
     has_header: bool,
 ) -> Result<ImportResult, String> {
-    let storage = storage.lock().await;
-    let list_uuid = Uuid::parse_str(&list_id).map_err(|e| e.to_string())?;
+    let list_uuid = parse_id(&list_id)?;
 
     // Parse column mapping
     let mapping: std::collections::HashMap<String, usize> =
@@ -779,18 +599,7 @@ pub async fn import_contacts_csv(
         .has_headers(has_header)
         .from_reader(content.as_bytes());
 
-    let mut contacts_data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-
-    // Build set of existing emails in this list for dedup
-    let existing_emails: std::collections::HashSet<String> = contacts_data
-        .contacts
-        .iter()
-        .filter(|c| c.list_ids.contains(&list_uuid))
-        .map(|c| c.email.to_lowercase())
-        .collect();
-
-    let mut imported: u32 = 0;
-    let mut skipped: u32 = 0;
+    let mut rows: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let max_rows: usize = 100_000;
 
@@ -821,55 +630,36 @@ pub async fn import_contacts_csv(
             continue;
         }
 
-        // Check duplicate
-        if existing_emails.contains(&email.to_lowercase()) {
-            skipped += 1;
-            continue;
-        }
-
-        let first_name = first_name_col
-            .and_then(|col| record.get(col))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let last_name = last_name_col
-            .and_then(|col| record.get(col))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let contact = Contact {
-            id: Uuid::new_v4(),
-            email,
-            first_name,
-            last_name,
-            list_ids: vec![list_uuid],
-            status: ContactStatus::Active,
-            created_at: Utc::now(),
-            custom_fields: std::collections::HashMap::new(),
+        let field = |col: Option<usize>| {
+            col.and_then(|col| record.get(col))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         };
-
-        contacts_data.contacts.push(contact);
-        imported += 1;
+        rows.push((email, field(first_name_col), field(last_name_col)));
     }
 
-    // Update contact count
-    if let Some(list) = contacts_data
-        .contact_lists
-        .iter_mut()
-        .find(|l| l.id == list_uuid)
-    {
-        let count = contacts_data
-            .contacts
-            .iter()
-            .filter(|c| c.list_ids.contains(&list_uuid))
-            .count();
-        list.contact_count = count;
-    }
-
-    storage
-        .save_contacts(&contacts_data)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Addresses already in the list, or repeated in the file, are skipped.
+    let (imported, skipped) = db
+        .with(|conn| {
+            repo::contact_list(conn, list_uuid)?.context("Contact list not found")?;
+            let (mut imported, mut skipped) = (0u32, 0u32);
+            for (email, first_name, last_name) in &rows {
+                let added = repo::add_to_list(
+                    conn,
+                    list_uuid,
+                    email,
+                    first_name.as_deref(),
+                    last_name.as_deref(),
+                )?;
+                if added {
+                    imported += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            Ok((imported, skipped))
+        })
+        .map_err(err)?;
 
     Ok(ImportResult {
         imported,
@@ -880,55 +670,29 @@ pub async fn import_contacts_csv(
 
 // Tracking commands
 #[tauri::command]
-pub async fn setup_tracking(
-    storage: State<'_, DatabaseState>,
-) -> Result<email::tracking::TrackingConfig, String> {
-    let storage = storage.lock().await;
-    let settings = storage.get_settings().await.map_err(|e| e.to_string())?;
-
-    let access_key = settings
-        .ses_settings
-        .access_key_id
-        .as_ref()
-        .ok_or("AWS SES Access Key not configured")?;
-    let secret_key = settings
-        .ses_settings
-        .secret_access_key
-        .as_ref()
-        .ok_or("AWS SES Secret Key not configured")?;
+pub async fn setup_tracking(db: State<'_, Db>) -> Result<email::tracking::TrackingConfig, String> {
+    let (access_key, secret_key, settings) = ses_credentials(&db)?;
 
     let config =
-        email::tracking::setup_tracking(access_key, secret_key, &settings.ses_settings.region)
+        email::tracking::setup_tracking(&access_key, &secret_key, &settings.ses_settings.region)
             .await
             .map_err(|e| format!("Tracking setup failed: {}", e))?;
 
-    // Save tracking config to settings
-    let mut updated_settings = settings.clone();
-    updated_settings.ses_settings.tracking_config_set = Some(config.configuration_set_name.clone());
-    updated_settings.ses_settings.tracking_queue_url = Some(config.sqs_queue_url.clone());
-    storage
-        .save_settings(&updated_settings)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Re-read the settings so changes made during the AWS calls are kept.
+    db.with(|conn| {
+        let mut settings = repo::settings(conn)?;
+        settings.ses_settings.tracking_config_set = Some(config.configuration_set_name.clone());
+        settings.ses_settings.tracking_queue_url = Some(config.sqs_queue_url.clone());
+        repo::save_settings(conn, &settings)
+    })
+    .map_err(err)?;
 
     Ok(config)
 }
 
 #[tauri::command]
-pub async fn poll_tracking_events(storage: State<'_, DatabaseState>) -> Result<u32, String> {
-    let storage = storage.lock().await;
-    let settings = storage.get_settings().await.map_err(|e| e.to_string())?;
-
-    let access_key = settings
-        .ses_settings
-        .access_key_id
-        .as_ref()
-        .ok_or("AWS SES Access Key not configured")?;
-    let secret_key = settings
-        .ses_settings
-        .secret_access_key
-        .as_ref()
-        .ok_or("AWS SES Secret Key not configured")?;
+pub async fn poll_tracking_events(db: State<'_, Db>) -> Result<u32, String> {
+    let (access_key, secret_key, settings) = ses_credentials(&db)?;
     let queue_url = settings
         .ses_settings
         .tracking_queue_url
@@ -936,9 +700,9 @@ pub async fn poll_tracking_events(storage: State<'_, DatabaseState>) -> Result<u
         .ok_or("Tracking not configured. Run Setup Tracking first.")?;
 
     email::tracking::poll_events(
-        &storage,
-        access_key,
-        secret_key,
+        &db,
+        &access_key,
+        &secret_key,
         &settings.ses_settings.region,
         queue_url,
     )
@@ -1113,26 +877,20 @@ pub async fn validate_emails(emails: Vec<String>) -> Result<ValidationSummary, S
 
 #[tauri::command]
 pub async fn validate_contact_list(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     list_id: String,
 ) -> Result<ValidationSummary, String> {
-    let storage = storage.lock().await;
-    let list_uuid = Uuid::parse_str(&list_id).map_err(|e| e.to_string())?;
-    let data = storage.get_contacts().await.map_err(|e| e.to_string())?;
-
-    let emails: Vec<String> = data
-        .contacts
-        .iter()
-        .filter(|c| c.list_ids.contains(&list_uuid))
-        .map(|c| c.email.clone())
+    let list_id = parse_id(&list_id)?;
+    let emails: Vec<String> = db
+        .with(|conn| repo::contacts_in_list(conn, list_id))
+        .map_err(err)?
+        .into_iter()
+        .map(|c| c.email)
         .collect();
 
     if emails.is_empty() {
         return Err("No contacts in this list".to_string());
     }
-
-    // Drop the lock before the async DNS calls
-    drop(storage);
 
     validate_emails(emails).await
 }

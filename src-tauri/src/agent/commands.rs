@@ -1,40 +1,33 @@
+use anyhow::Context;
 use chrono::Utc;
 use log::{error, info};
-use std::sync::Arc;
 use tauri::State;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::models::*;
 use super::{context, providers};
+use crate::database::db::Db;
 use crate::database::models::*;
-use crate::database::storage::DatabaseStorage;
+use crate::database::repo;
 
-type DatabaseState = Arc<Mutex<DatabaseStorage>>;
+fn err(e: anyhow::Error) -> String {
+    e.to_string()
+}
+
+fn parse_id(id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(id).map_err(|e| e.to_string())
+}
 
 #[tauri::command]
-pub async fn get_agent_sessions(
-    storage: State<'_, DatabaseState>,
-) -> Result<Vec<AgentSession>, String> {
-    let storage = storage.lock().await;
-    let data = storage
-        .get_agent_sessions()
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(data.sessions)
+pub async fn get_agent_sessions(db: State<'_, Db>) -> Result<Vec<AgentSession>, String> {
+    db.with(repo::agent_sessions).map_err(err)
 }
 
 #[tauri::command]
 pub async fn create_agent_session(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     title: String,
 ) -> Result<AgentSession, String> {
-    let storage = storage.lock().await;
-    let mut data = storage
-        .get_agent_sessions()
-        .await
-        .map_err(|e| e.to_string())?;
-
     let session = AgentSession {
         id: Uuid::new_v4(),
         title,
@@ -42,59 +35,30 @@ pub async fn create_agent_session(
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
-
-    data.sessions.insert(0, session.clone());
-    storage
-        .save_agent_sessions(&data)
-        .await
-        .map_err(|e| e.to_string())?;
+    db.with(|conn| repo::insert_agent_session(conn, &session))
+        .map_err(err)?;
     Ok(session)
 }
 
 #[tauri::command]
-pub async fn delete_agent_session(
-    storage: State<'_, DatabaseState>,
-    id: String,
-) -> Result<(), String> {
-    let storage = storage.lock().await;
-    let mut data = storage
-        .get_agent_sessions()
-        .await
-        .map_err(|e| e.to_string())?;
-    let session_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    data.sessions.retain(|s| s.id != session_id);
-    storage
-        .save_agent_sessions(&data)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn delete_agent_session(db: State<'_, Db>, id: String) -> Result<(), String> {
+    let id = parse_id(&id)?;
+    db.with(|conn| repo::delete_agent_session(conn, id))
+        .map_err(err)
 }
 
 #[tauri::command]
 pub async fn rename_agent_session(
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     id: String,
     title: String,
 ) -> Result<AgentSession, String> {
-    let storage = storage.lock().await;
-    let mut data = storage
-        .get_agent_sessions()
-        .await
-        .map_err(|e| e.to_string())?;
-    let session_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-
-    if let Some(session) = data.sessions.iter_mut().find(|s| s.id == session_id) {
-        session.title = title;
-        session.updated_at = Utc::now();
-        let updated = session.clone();
-        storage
-            .save_agent_sessions(&data)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(updated)
-    } else {
-        Err("Session not found".to_string())
-    }
+    let id = parse_id(&id)?;
+    db.with(|conn| {
+        repo::rename_agent_session(conn, id, &title)?;
+        repo::agent_session(conn, id)?.context("Session not found")
+    })
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -153,49 +117,13 @@ pub async fn get_ai_provider_models(provider: String) -> Result<Vec<String>, Str
 #[tauri::command]
 pub async fn send_agent_message(
     app: tauri::AppHandle,
-    storage: State<'_, DatabaseState>,
+    db: State<'_, Db>,
     session_id: String,
     message: String,
 ) -> Result<AgentMessage, String> {
     info!("Agent message in session {}", session_id);
-    let session_uuid = Uuid::parse_str(&session_id).map_err(|e| e.to_string())?;
+    let session_uuid = parse_id(&session_id)?;
 
-    // Phase 1: Load data under lock
-    let (_sessions_data, settings, system_prompt, history) = {
-        let s = storage.lock().await;
-
-        let sessions_data = s.get_agent_sessions().await.map_err(|e| e.to_string())?;
-        let settings = s.get_settings().await.map_err(|e| e.to_string())?;
-        let system_prompt = context::build_system_prompt(&s)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let session = sessions_data
-            .sessions
-            .iter()
-            .find(|s| s.id == session_uuid)
-            .ok_or("Session not found")?;
-
-        let all_messages: Vec<(MessageRole, String)> = session
-            .messages
-            .iter()
-            .map(|m| (m.role.clone(), m.content.clone()))
-            .collect();
-
-        // Sliding window: keep last 20 messages to control token usage
-        let max_history = 20;
-        let mut history: Vec<(MessageRole, String)> = if all_messages.len() > max_history {
-            all_messages[all_messages.len() - max_history..].to_vec()
-        } else {
-            all_messages
-        };
-        history.push((MessageRole::User, message.clone()));
-
-        (sessions_data, settings, system_prompt, history)
-        // lock released
-    };
-
-    // Add user message to session
     let user_msg = AgentMessage {
         id: Uuid::new_v4(),
         role: MessageRole::User,
@@ -203,24 +131,32 @@ pub async fn send_agent_message(
         timestamp: Utc::now(),
     };
 
-    // Save user message — re-read fresh to avoid race condition
-    {
-        let s = storage.lock().await;
-        let mut fresh_data = s.get_agent_sessions().await.map_err(|e| e.to_string())?;
-        if let Some(session) = fresh_data
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == session_uuid)
-        {
-            session.messages.push(user_msg);
-            session.updated_at = Utc::now();
-        }
-        s.save_agent_sessions(&fresh_data)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    // Phase 1: Save the user message and load what the AI call needs
+    let (settings, system_prompt, history) = db
+        .with(|conn| {
+            let session = repo::agent_session(conn, session_uuid)?.context("Session not found")?;
+            repo::append_agent_message(conn, session_uuid, &user_msg)?;
 
-    // Phase 2: Call AI API (no lock held)
+            // Sliding window: keep last 20 messages to control token usage
+            let max_history = 20;
+            let skip = session.messages.len().saturating_sub(max_history);
+            let mut history: Vec<(MessageRole, String)> = session
+                .messages
+                .into_iter()
+                .skip(skip)
+                .map(|m| (m.role, m.content))
+                .collect();
+            history.push((MessageRole::User, user_msg.content.clone()));
+
+            Ok((
+                repo::settings(conn)?,
+                context::build_system_prompt(conn)?,
+                history,
+            ))
+        })
+        .map_err(err)?;
+
+    // Phase 2: Call AI API (database not held)
     let ai_response = providers::send_message(
         &app,
         &settings.ai_settings,
@@ -234,7 +170,7 @@ pub async fn send_agent_message(
         format!("AI error: {}", e)
     })?;
 
-    // Phase 3: Parse actions and execute under lock
+    // Phase 3: Parse actions and execute them
     let mut final_response = ai_response.clone();
 
     // Check for [ACTION] blocks
@@ -242,59 +178,50 @@ pub async fn send_agent_message(
         if let Some(action_end) = ai_response.find("[/ACTION]") {
             let action_json = &ai_response[action_start + 8..action_end];
             match serde_json::from_str::<AgentAction>(action_json) {
-                Ok(action) => {
-                    let s = storage.lock().await;
-                    match action {
-                        AgentAction::CreateTemplate {
-                            name,
-                            subject,
-                            html_content,
-                            text_content,
-                        } => {
-                            let mut templates =
-                                s.get_templates().await.map_err(|e| e.to_string())?;
-                            let template = Template {
-                                id: Uuid::new_v4(),
-                                name: name.clone(),
-                                subject,
-                                html_content,
-                                text_content,
-                                created_at: Utc::now(),
-                                updated_at: Utc::now(),
-                            };
-                            templates.templates.push(template);
-                            s.save_templates(&templates)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            info!("Agent created template: {}", name);
-                            final_response.push_str("\n\n> Template created successfully.");
-                        }
-                        AgentAction::CreateCampaign {
-                            name,
-                            subject,
-                            from_email,
-                            from_name,
-                            contact_list_names,
-                            html_content,
-                        } => {
-                            let mut campaigns =
-                                s.get_campaigns().await.map_err(|e| e.to_string())?;
-                            let contacts_data =
-                                s.get_contacts().await.map_err(|e| e.to_string())?;
+                Ok(AgentAction::CreateTemplate {
+                    name,
+                    subject,
+                    html_content,
+                    text_content,
+                }) => {
+                    let template = Template {
+                        id: Uuid::new_v4(),
+                        name,
+                        subject,
+                        html_content,
+                        text_content,
+                        created_at: Utc::now(),
+                        updated_at: Utc::now(),
+                    };
+                    db.with(|conn| repo::save_template(conn, &template))
+                        .map_err(err)?;
+                    info!("Agent created template: {}", template.name);
+                    final_response.push_str("\n\n> Template created successfully.");
+                }
+                Ok(AgentAction::CreateCampaign {
+                    name,
+                    subject,
+                    from_email,
+                    from_name,
+                    contact_list_names,
+                    html_content,
+                }) => {
+                    db.with(|conn| {
+                        // Resolve contact list names to IDs
+                        let lists = repo::contact_lists(conn)?;
+                        let contact_list_ids: Vec<Uuid> = contact_list_names
+                            .iter()
+                            .filter_map(|name| {
+                                lists
+                                    .iter()
+                                    .find(|l| l.name.to_lowercase() == name.to_lowercase())
+                                    .map(|l| l.id)
+                            })
+                            .collect();
 
-                            // Resolve contact list names to IDs
-                            let contact_list_ids: Vec<Uuid> = contact_list_names
-                                .iter()
-                                .filter_map(|name| {
-                                    contacts_data
-                                        .contact_lists
-                                        .iter()
-                                        .find(|l| l.name.to_lowercase() == name.to_lowercase())
-                                        .map(|l| l.id)
-                                })
-                                .collect();
-
-                            let campaign = Campaign {
+                        repo::save_campaign(
+                            conn,
+                            &Campaign {
                                 id: Uuid::new_v4(),
                                 name: name.clone(),
                                 subject,
@@ -310,15 +237,12 @@ pub async fn send_agent_message(
                                     from_name,
                                     reply_to: None,
                                 },
-                            };
-                            campaigns.campaigns.push(campaign);
-                            s.save_campaigns(&campaigns)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            info!("Agent created campaign: {}", name);
-                            final_response.push_str("\n\n> Campaign created successfully.");
-                        }
-                    }
+                            },
+                        )
+                    })
+                    .map_err(err)?;
+                    info!("Agent created campaign: {}", name);
+                    final_response.push_str("\n\n> Campaign created successfully.");
                 }
                 Err(e) => {
                     error!("Failed to parse ACTION block: {} — raw: {}", e, action_json);
@@ -352,38 +276,29 @@ pub async fn send_agent_message(
         timestamp: Utc::now(),
     };
 
-    {
-        let s = storage.lock().await;
-        let mut sessions_data = s.get_agent_sessions().await.map_err(|e| e.to_string())?;
-        if let Some(session) = sessions_data
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == session_uuid)
-        {
-            session.messages.push(assistant_msg.clone());
-            session.updated_at = Utc::now();
+    db.with(|conn| {
+        repo::append_agent_message(conn, session_uuid, &assistant_msg)?;
 
-            // Auto-title: use first user message as title if still default
-            if session.title == "New Chat" && session.messages.len() <= 2 {
-                if let Some(first_user) = session
-                    .messages
-                    .iter()
-                    .find(|m| matches!(m.role, MessageRole::User))
-                {
-                    let title = if first_user.content.chars().count() > 40 {
-                        let truncated: String = first_user.content.chars().take(40).collect();
-                        format!("{}...", truncated)
-                    } else {
-                        first_user.content.clone()
-                    };
-                    session.title = title;
-                }
+        // Auto-title: use first user message as title if still default
+        let session = repo::agent_session(conn, session_uuid)?.context("Session not found")?;
+        if session.title == "New Chat" && session.messages.len() <= 2 {
+            if let Some(first_user) = session
+                .messages
+                .iter()
+                .find(|m| matches!(m.role, MessageRole::User))
+            {
+                let title = if first_user.content.chars().count() > 40 {
+                    let truncated: String = first_user.content.chars().take(40).collect();
+                    format!("{}...", truncated)
+                } else {
+                    first_user.content.clone()
+                };
+                repo::rename_agent_session(conn, session_uuid, &title)?;
             }
         }
-        s.save_agent_sessions(&sessions_data)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+        Ok(())
+    })
+    .map_err(err)?;
 
     // Return full response to frontend (includes [ACTION]/[QUESTION] for rendering)
     let frontend_msg = AgentMessage {
