@@ -57,6 +57,7 @@ pub fn run() {
             verify_ses_credentials,
             send_test_email,
             send_campaign,
+            get_send_progress,
             import_contacts_csv,
             setup_tracking,
             poll_tracking_events,

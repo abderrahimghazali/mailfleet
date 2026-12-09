@@ -490,30 +490,18 @@ pub async fn send_campaign(
     info!("Sending campaign {}", campaign_id);
     let campaign_uuid = parse_id(&campaign_id)?;
 
-    let prepared = db
+    let job = db
         .with(|conn| email::sender::prepare_campaign(conn, campaign_uuid))
         .map_err(|e| {
             error!("Campaign prepare failed: {}", e);
             format!("Campaign send failed: {}", e)
         })?;
 
-    let (result, analytics_events) = email::sender::execute_send(&prepared).await.map_err(|e| {
+    let result = email::sender::send_queued(&db, &job).await.map_err(|e| {
         error!("Campaign send failed: {}", e);
+        // Leave it resumable rather than stuck in Sending.
+        let _ = db.with(|conn| repo::finish_send(conn, campaign_uuid, &CampaignStatus::Paused));
         format!("Campaign send failed: {}", e)
-    })?;
-
-    db.with(|conn| {
-        repo::record_send(
-            conn,
-            campaign_uuid,
-            result.sent,
-            result.errors.len() as u32,
-            &analytics_events,
-        )
-    })
-    .map_err(|e| {
-        error!("Campaign finalize failed: {}", e);
-        format!("Failed to save campaign results: {}", e)
     })?;
 
     info!(
@@ -523,6 +511,17 @@ pub async fn send_campaign(
         result.errors.len()
     );
     Ok(result)
+}
+
+/// How far the campaign's current send has got.
+#[tauri::command]
+pub async fn get_send_progress(
+    db: State<'_, Db>,
+    campaign_id: String,
+) -> Result<SendProgress, String> {
+    let campaign_id = parse_id(&campaign_id)?;
+    db.with(|conn| repo::send_progress(conn, campaign_id))
+        .map_err(err)
 }
 
 // CSV Import

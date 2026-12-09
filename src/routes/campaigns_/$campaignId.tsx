@@ -2,7 +2,7 @@ import { createFileRoute, useNavigate, Link } from '@tanstack/react-router'
 import { route } from '@/constants/routes'
 import { useEffect, useState } from 'react'
 import { DatabaseService } from '@/services/database'
-import type { Campaign, ContactList, CampaignAnalytics } from '@/types/database'
+import type { Campaign, ContactList, CampaignAnalytics, SendProgress } from '@/types/database'
 import { PageHeader } from '@/components/PageHeader'
 import {
   Mail,
@@ -36,6 +36,7 @@ function CampaignDetail() {
   const [campaign, setCampaign] = useState<Campaign | null>(null)
   const [contactLists, setContactLists] = useState<ContactList[]>([])
   const [analytics, setAnalytics] = useState<CampaignAnalytics | null>(null)
+  const [sendProgress, setSendProgress] = useState<SendProgress | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -56,12 +57,14 @@ function CampaignDetail() {
         setCampaign(foundCampaign)
 
         // Load contact lists and analytics independently
-        const [lists, analyticsData] = await Promise.all([
+        const [lists, analyticsData, progress] = await Promise.all([
           DatabaseService.getContactLists().catch(() => []),
           DatabaseService.getCampaignAnalytics(campaignId).catch(() => null),
+          DatabaseService.getSendProgress(campaignId).catch(() => null),
         ])
         setContactLists(lists)
         setAnalytics(analyticsData)
+        setSendProgress(progress)
 
       } catch (err) {
         console.error('Failed to load campaign data:', err)
@@ -177,6 +180,15 @@ function CampaignDetail() {
           </div>
         </div>
 
+        {campaign.status === 'Paused' && sendProgress && sendProgress.sent + sendProgress.pending + sendProgress.failed > 0 && (
+          <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              Sending paused: {sendProgress.sent} of {sendProgress.sent + sendProgress.pending + sendProgress.failed} sent
+              {sendProgress.failed > 0 ? `, ${sendProgress.failed} failed` : ''}. Open Edit to resume.
+            </span>
+          </div>
+        )}
 
         <Tabs defaultValue="info" className="w-full">
           <TabsList className="grid w-full grid-cols-3">

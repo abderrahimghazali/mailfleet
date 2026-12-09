@@ -337,24 +337,6 @@ pub fn remove_contact(conn: &Connection, contact_id: Uuid, list_id: Option<Uuid>
     Ok(removed > 0)
 }
 
-/// Active, unsuppressed contacts in the campaign's lists, one per address.
-pub fn campaign_recipients(conn: &Connection, campaign_id: Uuid) -> Result<Vec<Contact>> {
-    query_all(
-        conn,
-        &format!(
-            "{CONTACT_SELECT}
-             WHERE c.status = 'Active'
-               AND c.id IN (SELECT m.contact_id FROM list_memberships m
-                            JOIN campaign_lists cl ON cl.list_id = m.list_id
-                            WHERE cl.campaign_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM suppressions s WHERE s.email = c.email)
-             ORDER BY c.rowid"
-        ),
-        [campaign_id.to_string()],
-        contact_from_row,
-    )
-}
-
 /// Marks the address as bounced or complained and adds it to the suppression list.
 pub fn suppress(
     conn: &Connection,
@@ -499,42 +481,6 @@ pub fn campaign_analytics(
         .optional()?)
 }
 
-/// Marks the campaign as sent and records the send. Send errors count as
-/// bounces only on a campaign's first send, as before.
-pub fn record_send(
-    conn: &Connection,
-    campaign_id: Uuid,
-    sent: u32,
-    errors: u32,
-    events: &[AnalyticsEvent],
-) -> Result<()> {
-    let id = campaign_id.to_string();
-    conn.execute(
-        "UPDATE campaigns SET status = 'Sent', updated_at = ?2 WHERE id = ?1",
-        params![id, ts(&Utc::now())],
-    )?;
-    conn.execute(
-        "INSERT INTO campaign_stats (campaign_id, sent, bounced) VALUES (?1, ?2, ?3)
-         ON CONFLICT(campaign_id) DO UPDATE SET sent = sent + excluded.sent",
-        params![id, sent, errors],
-    )?;
-    let mut insert = conn.prepare_cached(
-        "INSERT INTO analytics_events
-           (campaign_id, event_type, occurred_at, contact_id, email, metadata)
-         VALUES (?1, ?2, ?3, ?4, (SELECT email FROM contacts WHERE id = ?4), ?5)",
-    )?;
-    for event in events {
-        insert.execute(params![
-            id,
-            variant(&event.event_type)?,
-            ts(&event.timestamp),
-            event.contact_id.to_string(),
-            serde_json::to_string(&event.metadata)?
-        ])?;
-    }
-    Ok(())
-}
-
 /// Adds one to a campaign's counter. Returns false if the campaign has no
 /// stats yet, which means it has not finished sending.
 pub fn count_event(conn: &Connection, campaign_id: Uuid, event: &EventType) -> Result<bool> {
@@ -552,6 +498,139 @@ pub fn count_event(conn: &Connection, campaign_id: Uuid, event: &EventType) -> R
         [campaign_id.to_string()],
     )?;
     Ok(updated > 0)
+}
+
+// Send queue
+
+/// Starts a new send: replaces the campaign's recipients with its lists'
+/// active, unsuppressed contacts, one per address.
+pub fn start_send(conn: &Connection, campaign_id: Uuid) -> Result<()> {
+    let id = campaign_id.to_string();
+    conn.execute("DELETE FROM send_recipients WHERE campaign_id = ?1", [&id])?;
+    conn.execute(
+        "INSERT INTO send_recipients (campaign_id, email, contact_id, first_name, last_name)
+         SELECT ?1, c.email, c.id, c.first_name, c.last_name FROM contacts c
+         WHERE c.status = 'Active'
+           AND c.id IN (SELECT m.contact_id FROM list_memberships m
+                        JOIN campaign_lists cl ON cl.list_id = m.list_id
+                        WHERE cl.campaign_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM suppressions s WHERE s.email = c.email)",
+        [&id],
+    )?;
+    // Tracking events only count once this row exists.
+    conn.execute(
+        "INSERT OR IGNORE INTO campaign_stats (campaign_id) VALUES (?1)",
+        [&id],
+    )?;
+    Ok(())
+}
+
+/// Puts failed recipients back in the queue, for a resumed send.
+pub fn retry_failed(conn: &Connection, campaign_id: Uuid) -> Result<()> {
+    conn.execute(
+        "UPDATE send_recipients SET status = 'Pending', error = NULL
+         WHERE campaign_id = ?1 AND status = 'Failed'",
+        [campaign_id.to_string()],
+    )?;
+    Ok(())
+}
+
+pub fn pending_recipients(
+    conn: &Connection,
+    campaign_id: Uuid,
+    limit: usize,
+) -> Result<Vec<Recipient>> {
+    query_all(
+        conn,
+        "SELECT email, first_name, last_name FROM send_recipients
+         WHERE campaign_id = ?1 AND status = 'Pending' ORDER BY email LIMIT ?2",
+        params![campaign_id.to_string(), limit as i64],
+        |row| {
+            Ok(Recipient {
+                email: row.get(0)?,
+                first_name: row.get(1)?,
+                last_name: row.get(2)?,
+            })
+        },
+    )
+}
+
+pub fn record_sent(
+    conn: &Connection,
+    campaign_id: Uuid,
+    email: &str,
+    message_id: &str,
+) -> Result<()> {
+    let id = campaign_id.to_string();
+    let now = ts(&Utc::now());
+    conn.execute(
+        "UPDATE send_recipients SET status = 'Sent', ses_message_id = ?3, attempted_at = ?4
+         WHERE campaign_id = ?1 AND email = ?2",
+        params![id, email, message_id, now],
+    )?;
+    conn.execute(
+        "UPDATE campaign_stats SET sent = sent + 1 WHERE campaign_id = ?1",
+        [&id],
+    )?;
+    conn.execute(
+        "INSERT INTO analytics_events
+           (campaign_id, event_type, occurred_at, contact_id, email, ses_message_id)
+         SELECT campaign_id, 'Sent', ?4, contact_id, email, ?3 FROM send_recipients
+         WHERE campaign_id = ?1 AND email = ?2",
+        params![id, email, message_id, now],
+    )?;
+    Ok(())
+}
+
+pub fn record_failed(conn: &Connection, campaign_id: Uuid, email: &str, error: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE send_recipients SET status = 'Failed', error = ?3, attempted_at = ?4
+         WHERE campaign_id = ?1 AND email = ?2",
+        params![campaign_id.to_string(), email, error, ts(&Utc::now())],
+    )?;
+    Ok(())
+}
+
+pub fn send_progress(conn: &Connection, campaign_id: Uuid) -> Result<SendProgress> {
+    Ok(conn.query_row(
+        "SELECT count(*) FILTER (WHERE status = 'Pending'),
+                count(*) FILTER (WHERE status = 'Sent'),
+                count(*) FILTER (WHERE status = 'Failed')
+         FROM send_recipients WHERE campaign_id = ?1",
+        [campaign_id.to_string()],
+        |row| {
+            Ok(SendProgress {
+                pending: row.get(0)?,
+                sent: row.get(1)?,
+                failed: row.get(2)?,
+            })
+        },
+    )?)
+}
+
+pub fn is_sending(conn: &Connection, campaign_id: Uuid) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM campaigns WHERE id = ?1 AND status = 'Sending')",
+        [campaign_id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Moves a campaign out of Sending. Does nothing if it was paused or deleted
+/// in the meantime.
+pub fn finish_send(conn: &Connection, campaign_id: Uuid, status: &CampaignStatus) -> Result<()> {
+    conn.execute(
+        "UPDATE campaigns SET status = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'Sending'",
+        params![campaign_id.to_string(), variant(status)?, ts(&Utc::now())],
+    )?;
+    Ok(())
+}
+
+pub fn pause_interrupted_sends(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE campaigns SET status = 'Paused', updated_at = ?1 WHERE status = 'Sending'",
+        [ts(&Utc::now())],
+    )?)
 }
 
 #[cfg(test)]
@@ -673,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn recipients_are_active_unsuppressed_and_unique() {
+    fn a_send_snapshots_active_unsuppressed_recipients_once_each() {
         let conn = database();
         let (a, b) = (list(&conn, "A"), list(&conn, "B"));
         for email in ["ok@example.com", "bounced@example.com"] {
@@ -692,42 +771,69 @@ mod tests {
         )
         .unwrap();
 
-        let recipients = campaign_recipients(&conn, campaign.id).unwrap();
+        start_send(&conn, campaign.id).unwrap();
+        let recipients = pending_recipients(&conn, campaign.id, 10).unwrap();
         assert_eq!(recipients.len(), 1);
         assert_eq!(recipients[0].email, "ok@example.com");
     }
 
     #[test]
-    fn send_and_tracking_counters() {
+    fn send_queue_tracks_each_recipient() {
         let conn = database();
         let a = list(&conn, "A");
-        add_to_list(&conn, a, "ada@example.com", None, None).unwrap();
-        let contact = contact_by_email(&conn, "ada@example.com").unwrap().unwrap();
+        for email in ["a@example.com", "b@example.com", "c@example.com"] {
+            add_to_list(&conn, a, email, None, None).unwrap();
+        }
         let campaign = campaign_for(&conn, vec![a]);
 
-        // No stats until the first send is recorded.
+        // No stats until a send starts.
         assert!(!count_event(&conn, campaign.id, &EventType::Opened).unwrap());
-
-        let event = AnalyticsEvent {
-            event_type: EventType::Sent,
-            timestamp: Utc::now(),
-            contact_id: contact.id,
-            metadata: Default::default(),
-        };
-        record_send(&conn, campaign.id, 1, 2, std::slice::from_ref(&event)).unwrap();
-        record_send(&conn, campaign.id, 3, 5, &[event]).unwrap();
+        start_send(&conn, campaign.id).unwrap();
         assert!(count_event(&conn, campaign.id, &EventType::Opened).unwrap());
 
+        record_sent(&conn, campaign.id, "a@example.com", "msg-1").unwrap();
+        record_failed(&conn, campaign.id, "b@example.com", "rejected").unwrap();
+        let progress = send_progress(&conn, campaign.id).unwrap();
+        assert_eq!(
+            (progress.pending, progress.sent, progress.failed),
+            (1, 1, 1)
+        );
+        let pending = pending_recipients(&conn, campaign.id, 10).unwrap();
+        assert_eq!(pending[0].email, "c@example.com");
+
+        retry_failed(&conn, campaign.id).unwrap();
+        let progress = send_progress(&conn, campaign.id).unwrap();
+        assert_eq!(
+            (progress.pending, progress.sent, progress.failed),
+            (2, 1, 0)
+        );
+
         let stats = campaign_analytics(&conn, campaign.id).unwrap().unwrap();
-        assert_eq!((stats.sent, stats.bounced, stats.opened), (4, 2, 1));
-        let saved = super::campaign(&conn, campaign.id).unwrap().unwrap();
-        assert!(matches!(saved.status, CampaignStatus::Sent));
-        let email: String = conn
-            .query_row("SELECT email FROM analytics_events LIMIT 1", [], |r| {
-                r.get(0)
-            })
+        assert_eq!((stats.sent, stats.bounced), (1, 0));
+        let event: (String, String) = conn
+            .query_row(
+                "SELECT email, ses_message_id FROM analytics_events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
-        assert_eq!(email, "ada@example.com");
+        assert_eq!(event, ("a@example.com".to_string(), "msg-1".to_string()));
+    }
+
+    #[test]
+    fn interrupted_sends_are_paused_and_finish_only_applies_while_sending() {
+        let conn = database();
+        let mut campaign = campaign_for(&conn, vec![]);
+        campaign.status = CampaignStatus::Sending;
+        save_campaign(&conn, &campaign).unwrap();
+        assert!(is_sending(&conn, campaign.id).unwrap());
+
+        assert_eq!(pause_interrupted_sends(&conn).unwrap(), 1);
+        assert!(!is_sending(&conn, campaign.id).unwrap());
+
+        finish_send(&conn, campaign.id, &CampaignStatus::Sent).unwrap();
+        let saved = super::campaign(&conn, campaign.id).unwrap().unwrap();
+        assert!(matches!(saved.status, CampaignStatus::Paused));
     }
 
     #[test]

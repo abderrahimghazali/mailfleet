@@ -108,6 +108,12 @@ export interface ImportResult {
   errors: string[];
 }
 
+export interface SendProgress {
+  pending: number;
+  sent: number;
+  failed: number;
+}
+
 export interface CampaignSendResult {
   sent: number;
   skipped: number;

@@ -8,6 +8,7 @@ import type {
   Settings,
   CampaignAnalytics,
   CampaignSendResult,
+  SendProgress,
   ImportResult,
   ColumnMapping,
   CreateCampaignRequest,
@@ -173,6 +174,10 @@ export class DatabaseService {
 
   static async sendCampaign(campaignId: string): Promise<CampaignSendResult> {
     return invoke('send_campaign', { campaignId });
+  }
+
+  static async getSendProgress(campaignId: string): Promise<SendProgress> {
+    return invoke('get_send_progress', { campaignId });
   }
 
   static async sendTestEmail(to: string, subject: string, htmlContent: string, fromEmail: string, fromName: string): Promise<string> {

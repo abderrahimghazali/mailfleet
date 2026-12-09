@@ -25,6 +25,17 @@ pub async fn verify_credentials(client: &Client) -> Result<()> {
     Ok(())
 }
 
+/// How many emails per second the account may send. Falls back to 1, the
+/// sandbox rate, if the quota cannot be read.
+pub async fn max_send_rate(client: &Client) -> usize {
+    let quota = client.get_account().send().await;
+    let rate = quota
+        .ok()
+        .and_then(|account| account.send_quota().map(|q| q.max_send_rate()))
+        .unwrap_or(1.0);
+    (rate as usize).max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn send_email(
     client: &Client,

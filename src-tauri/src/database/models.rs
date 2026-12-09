@@ -153,6 +153,21 @@ pub enum SuppressionReason {
     Complained,
 }
 
+/// A recipient of a campaign's current send.
+#[derive(Debug, Clone)]
+pub struct Recipient {
+    pub email: String,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendProgress {
+    pub pending: u32,
+    pub sent: u32,
+    pub failed: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportResult {
     pub imported: u32,

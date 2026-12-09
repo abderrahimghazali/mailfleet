@@ -1,4 +1,4 @@
-use crate::database::import;
+use crate::database::{import, repo};
 use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
 use rusqlite::{Connection, TransactionBehavior};
@@ -26,6 +26,19 @@ impl Db {
         if let Err(e) = import::archive_legacy_json(&dir) {
             warn!("Could not archive legacy JSON files: {e:#}");
         }
+        // Nothing is sending at startup, so a campaign still marked Sending
+        // was interrupted. Pause it; the user decides when to resume.
+        let interrupted = repo::pause_interrupted_sends(&conn)?;
+        if interrupted > 0 {
+            warn!("Paused {interrupted} campaign(s) interrupted mid-send");
+        }
+        Ok(Self(Mutex::new(conn)))
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Result<Self> {
+        let mut conn = Connection::open_in_memory()?;
+        setup(&mut conn)?;
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -68,6 +81,7 @@ fn restrict(_path: &Path, _mode: u32) -> Result<()> {
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_initial.sql"),
     include_str!("migrations/0002_remove_agent.sql"),
+    include_str!("migrations/0003_send_queue.sql"),
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {

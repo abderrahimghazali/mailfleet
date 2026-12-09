@@ -205,6 +205,9 @@ function EditCampaign() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       toast.error(msg)
+      // A failed send can leave the campaign paused; show its real status.
+      const latest = await DatabaseService.getCampaignById(campaignId).catch(() => null)
+      if (latest) setCampaign(latest)
     } finally {
       setSending(false)
     }
@@ -237,6 +240,7 @@ function EditCampaign() {
     .reduce((sum, l) => sum + l.contact_count, 0)
 
   const canSend = campaign?.status === 'Draft' || campaign?.status === 'Scheduled' || campaign?.status === 'Paused'
+  const resuming = campaign?.status === 'Paused'
 
   const handleCancel = () => {
     navigate({ to: route.campaigns })
@@ -440,7 +444,7 @@ function EditCampaign() {
                     ) : (
                       <>
                         <Send className="h-4 w-4 mr-2" />
-                        Send Campaign
+                        {resuming ? 'Resume Sending' : 'Send Campaign'}
                       </>
                     )}
                   </Button>
@@ -469,9 +473,11 @@ function EditCampaign() {
       <AlertDialog open={showSendConfirm} onOpenChange={setShowSendConfirm}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Send Campaign</AlertDialogTitle>
+            <AlertDialogTitle>{resuming ? 'Resume Sending' : 'Send Campaign'}</AlertDialogTitle>
             <AlertDialogDescription>
-              This will send "{formData.name}" to {totalRecipients} contacts across {selectedListIds.length} list(s). This action cannot be undone.
+              {resuming
+                ? `This will continue sending "${formData.name}" to the contacts who have not received it yet. This action cannot be undone.`
+                : `This will send "${formData.name}" to ${totalRecipients} contacts across ${selectedListIds.length} list(s). This action cannot be undone.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -480,7 +486,7 @@ function EditCampaign() {
               onClick={handleSendCampaign}
               className="bg-green-600 hover:bg-green-700"
             >
-              Send Now
+              {resuming ? 'Resume' : 'Send Now'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
