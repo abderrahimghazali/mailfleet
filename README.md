@@ -61,7 +61,7 @@
 | Backend | Rust, Tauri 2 |
 | Email | AWS SES v2 SDK |
 | Tracking | SES + SNS + SQS event pipeline |
-| Storage | JSON file-based (portable, no database required) |
+| Storage | SQLite (bundled, single local file) |
 
 ## Getting Started
 
